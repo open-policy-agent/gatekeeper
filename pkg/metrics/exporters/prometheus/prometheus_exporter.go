@@ -3,8 +3,9 @@ package prometheus
 import (
 	"context"
 	"flag"
-	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/metrics/exporters/common"
@@ -21,8 +22,9 @@ const (
 )
 
 var (
-	log            = logf.Log.WithName("prometheus-exporter")
-	prometheusPort = flag.Int("prometheus-port", 8888, "Prometheus port for metrics backend")
+	log                   = logf.Log.WithName("prometheus-exporter")
+	prometheusBindAddress = flag.String("prometheus-bind-address", "", "Host address for the Prometheus metrics endpoint (empty listens on all interfaces)")
+	prometheusPort        = flag.Int("prometheus-port", 8888, "Prometheus port for metrics backend")
 )
 
 func Start(ctx context.Context) error {
@@ -38,7 +40,7 @@ func Start(ctx context.Context) error {
 	reader := metric.WithReader(e)
 	common.AddReader(reader)
 
-	server := newPromSrv(*prometheusPort)
+	server := newPromSrv(*prometheusBindAddress, *prometheusPort)
 	errCh := make(chan error)
 	srv := func() {
 		err := server.ListenAndServe()
@@ -59,11 +61,11 @@ func Start(ctx context.Context) error {
 	return nil
 }
 
-func newPromSrv(port int) *http.Server {
+func newPromSrv(host string, port int) *http.Server {
 	sm := http.NewServeMux()
 	sm.Handle("/metrics", promhttp.Handler())
 	server := &http.Server{
-		Addr:              fmt.Sprintf(":%v", port),
+		Addr:              net.JoinHostPort(host, strconv.Itoa(port)),
 		Handler:           sm,
 		ReadHeaderTimeout: readHeaderTimeout,
 	}
