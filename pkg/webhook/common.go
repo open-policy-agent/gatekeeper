@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -176,7 +177,18 @@ func (h *webhookHandler) skipExcludedNamespace(req *admissionv1.AdmissionRequest
 		Version: req.Kind.Version,
 		Kind:    req.Kind.Kind,
 	})
-	obj.SetName(req.Name)
+	name := req.Name
+	if name == "" && req.Kind.Group == "" && req.Kind.Kind == namespaceKind {
+		// A Namespace is matched by its own name, and a client may leave the
+		// request name empty on CREATE. Fall back to the object's name, reading
+		// only metadata.name so ordinary resources keep the no-decode path.
+		var err error
+		name, err = namespaceObjectName(req)
+		if err != nil {
+			return false, err
+		}
+	}
+	obj.SetName(name)
 	obj.SetNamespace(req.Namespace)
 
 	isNamespaceExcluded, err := h.processExcluder.IsNamespaceExcluded(excludedProcess, obj)
@@ -185,6 +197,25 @@ func (h *webhookHandler) skipExcludedNamespace(req *admissionv1.AdmissionRequest
 	}
 
 	return isNamespaceExcluded, err
+}
+
+func namespaceObjectName(req *admissionv1.AdmissionRequest) (string, error) {
+	raw := req.Object.Raw
+	if req.Operation == admissionv1.Delete {
+		raw = req.OldObject.Raw
+	}
+	if len(raw) == 0 {
+		return "", nil
+	}
+	var partial struct {
+		Metadata struct {
+			Name string `json:"name"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(raw, &partial); err != nil {
+		return "", fmt.Errorf("reading name of Namespace object: %w", err)
+	}
+	return partial.Metadata.Name, nil
 }
 
 func GetCertNameVerifier() func(cs tls.ConnectionState) error {
