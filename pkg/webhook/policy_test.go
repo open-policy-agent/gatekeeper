@@ -589,6 +589,49 @@ func TestSkipExcludedNamespaceNamespaceWithEmptyNameIsNotExcluded(t *testing.T) 
 	require.False(t, excluded, "a Namespace request without a name must not match an exclusion pattern")
 }
 
+func TestSkipExcludedNamespaceNamespaceFallsBackToObjectName(t *testing.T) {
+	excluder := process.New()
+	excluder.Add([]v1alpha1.MatchEntry{{
+		ExcludedNamespaces: []wildcard.Wildcard{"ns-*"},
+		Processes:          []string{string(process.Webhook)},
+	}})
+
+	handler := webhookHandler{processExcluder: excluder}
+
+	tests := []struct {
+		name      string
+		operation admissionv1.Operation
+		object    []byte
+		oldObject []byte
+	}{
+		{
+			name:      "create",
+			operation: admissionv1.Create,
+			object:    []byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"ns-abc12","generateName":"ns-"}}`),
+		},
+		{
+			name:      "delete reads oldObject",
+			operation: admissionv1.Delete,
+			oldObject: []byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"ns-abc12"}}`),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &admissionv1.AdmissionRequest{
+				Kind:      metav1.GroupVersionKind{Group: "", Version: "v1", Kind: namespaceKind},
+				Operation: tt.operation,
+				Object:    runtime.RawExtension{Raw: tt.object},
+				OldObject: runtime.RawExtension{Raw: tt.oldObject},
+			}
+
+			excluded, err := handler.skipExcludedNamespace(req, process.Webhook)
+			require.NoError(t, err)
+			require.True(t, excluded, "a Namespace with an empty request name must be matched by metadata.name")
+		})
+	}
+}
+
 func TestExpandRequestSkipsDecodeWhenNoTemplateCanMatch(t *testing.T) {
 	deploymentTemplate := &expansionunversioned.ExpansionTemplate{}
 	require.NoError(t, yaml.Unmarshal([]byte(expansionfixtures.TempExpDeploymentExpandsPods), deploymentTemplate))
