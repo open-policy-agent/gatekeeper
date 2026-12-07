@@ -345,6 +345,8 @@ func specializeMatchConditions(conditions []admissionregistrationv1beta1.MatchCo
 			field = "namespaces"
 		case MatchExcludedNamespacesGlobV1Beta1():
 			field = matchExcludedNamespacesField
+		case MatchScopeV1Beta1():
+			field = "scope"
 		}
 		if _, present := match[field]; field != "" && !present {
 			continue
@@ -358,6 +360,8 @@ func specializeMatchConditions(conditions []admissionregistrationv1beta1.MatchCo
 			expression, specialized = specializeNameMatch(match[field])
 		case "namespaces", matchExcludedNamespacesField:
 			expression, specialized = specializeNamespaceMatch(match[field], field == matchExcludedNamespacesField)
+		case "scope":
+			expression, specialized = specializeScopeMatch(match[field])
 		}
 		if specialized {
 			condition.Expression = expression
@@ -486,6 +490,21 @@ func specializeNamespaceMatch(value interface{}, excluded bool) (string, bool) {
 		predicate = "!(" + predicate + ")"
 	}
 	return "[object, oldObject].exists(obj, obj != null && (!has(obj.metadata.namespace) || obj.metadata.namespace == \"\" ? true : (" + predicate + ")))", true
+}
+
+func specializeScopeMatch(value interface{}) (string, bool) {
+	scope, ok := value.(string)
+	if !ok {
+		return "", false
+	}
+	switch scope {
+	case "Namespaced":
+		return scopeNamespaced, true
+	case "Cluster":
+		return scopeCluster, true
+	default:
+		return celTrueLiteral, true
+	}
 }
 
 func specializedGlobPattern(glob string) (string, bool) {
