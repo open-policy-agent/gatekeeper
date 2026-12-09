@@ -79,6 +79,26 @@ const (
 	)
 	`
 
+	// scopeIsNamespaceObject and scopeHasNamespace mirror the webhook's scopeMatch in pkg/mutation/match.
+	// A Namespace object is treated as cluster-scoped even though the request carries its name as namespace.
+	scopeIsNamespaceObject = `(request.kind.group == "" && request.kind.kind == "Namespace")`
+	scopeHasNamespace      = `((has(request.namespace) && request.namespace != "") || [object, oldObject].exists(obj, obj != null && has(obj.metadata) && has(obj.metadata.namespace) && obj.metadata.namespace != ""))`
+	scopeNamespaced        = `!` + scopeIsNamespaceObject + ` && ` + scopeHasNamespace
+	scopeCluster           = scopeIsNamespaceObject + ` || !` + scopeHasNamespace
+
+	matchScope = `
+	!has(params.spec) ? true: (
+		!has(params.spec.match) ? true: (
+			!has(params.spec.match.scope) ? true : (
+				params.spec.match.scope == "Namespaced" ? (` + scopeNamespaced + `) : (
+					// "*" and unrecognized values match everything, as in the webhook
+					params.spec.match.scope == "Cluster" ? (` + scopeCluster + `) : true
+				)
+			)
+		)
+	)
+	`
+
 	// Expression to exclude objects in globally excluded namespaces and namespace objects themselves if they're in the exclusion list from Config resource.
 	matchGlobalExcludedNamespacesGlob = `
 	[object, oldObject].exists(obj,
@@ -176,6 +196,23 @@ func MatchKindsCEL() []cel.ExpressionAccessor {
 	}
 }
 
+func MatchScopeV1Beta1() admissionregistrationv1beta1.MatchCondition {
+	return admissionregistrationv1beta1.MatchCondition{
+		Name:       "gatekeeper_internal_match_scope",
+		Expression: matchScope,
+	}
+}
+
+func MatchScopeCEL() []cel.ExpressionAccessor {
+	mc := MatchScopeV1Beta1()
+	return []cel.ExpressionAccessor{
+		&matchconditions.MatchCondition{
+			Name:       mc.Name,
+			Expression: mc.Expression,
+		},
+	}
+}
+
 func BindParamsV1Beta1() admissionregistrationv1beta1.Variable {
 	return admissionregistrationv1beta1.Variable{
 		Name:       schema.ParamsName,
@@ -204,6 +241,7 @@ func AllMatchersV1Beta1() []admissionregistrationv1beta1.MatchCondition {
 		MatchNamespacesGlobV1Beta1(),
 		MatchNameGlobV1Beta1(),
 		MatchKindsV1Beta1(),
+		MatchScopeV1Beta1(),
 	}
 }
 

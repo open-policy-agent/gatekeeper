@@ -897,6 +897,117 @@ func TestMatchExcludedNamespacesGlob(t *testing.T) {
 	}
 }
 
+func TestMatchScope(t *testing.T) {
+	type target struct {
+		name      string
+		group     string
+		kind      string
+		namespace string
+		// requestNamespace is the namespace of the admission request, which can be set
+		// while the object itself omits metadata.namespace.
+		requestNamespace string
+		noMetadata       bool
+	}
+	namespaced := target{name: "namespaced", group: "", kind: "ConfigMap", namespace: "somens", requestNamespace: "somens"}
+	namespacedRequestOnly := target{name: "namespaced_request_only", group: "", kind: "ConfigMap", requestNamespace: "somens"}
+	clusterScoped := target{name: "cluster_scoped", group: "rbac.authorization.k8s.io", kind: "ClusterRole"}
+	namespaceObject := target{name: "namespace_object", group: "", kind: "Namespace", requestNamespace: "somens"}
+	noMetadata := target{name: "no_metadata", group: "example.com", kind: "Thing", noMetadata: true}
+
+	tests := []struct {
+		name        string
+		scope       interface{}
+		setScope    bool
+		target      target
+		shouldMatch bool
+	}{
+		{name: "no scope namespaced", target: namespaced, shouldMatch: true},
+		{name: "no scope cluster scoped", target: clusterScoped, shouldMatch: true},
+		{name: "wildcard cluster scoped", scope: "*", setScope: true, target: clusterScoped, shouldMatch: true},
+		{name: "wildcard namespaced", scope: "*", setScope: true, target: namespaced, shouldMatch: true},
+		{name: "unknown scope matches", scope: "namespaced", setScope: true, target: clusterScoped, shouldMatch: true},
+		{name: "null scope matches", scope: nil, setScope: true, target: clusterScoped, shouldMatch: true},
+		{name: "Namespaced matches namespaced", scope: "Namespaced", setScope: true, target: namespaced, shouldMatch: true},
+		{name: "Namespaced matches request namespace", scope: "Namespaced", setScope: true, target: namespacedRequestOnly, shouldMatch: true},
+		{name: "Namespaced skips cluster scoped", scope: "Namespaced", setScope: true, target: clusterScoped, shouldMatch: false},
+		{name: "Namespaced skips Namespace", scope: "Namespaced", setScope: true, target: namespaceObject, shouldMatch: false},
+		{name: "Namespaced skips no metadata", scope: "Namespaced", setScope: true, target: noMetadata, shouldMatch: false},
+		{name: "Cluster skips namespaced", scope: "Cluster", setScope: true, target: namespaced, shouldMatch: false},
+		{name: "Cluster skips request namespace", scope: "Cluster", setScope: true, target: namespacedRequestOnly, shouldMatch: false},
+		{name: "Cluster matches cluster scoped", scope: "Cluster", setScope: true, target: clusterScoped, shouldMatch: true},
+		{name: "Cluster matches Namespace", scope: "Cluster", setScope: true, target: namespaceObject, shouldMatch: true},
+		{name: "Cluster matches no metadata", scope: "Cluster", setScope: true, target: noMetadata, shouldMatch: true},
+	}
+	for _, test := range tests {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{}}
+		if !test.target.noMetadata {
+			obj.SetName("somename")
+			if test.target.namespace != "" {
+				obj.SetNamespace(test.target.namespace)
+			}
+		}
+		obj.SetGroupVersionKind(rSchema.GroupVersionKind{Group: test.target.group, Version: "v1", Kind: test.target.kind})
+		objBytes, err := json.Marshal(obj.Object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := &runtime.RawExtension{Raw: objBytes}
+
+		makeRequest := func(obj, oldObject *runtime.RawExtension) *admissionv1.AdmissionRequest {
+			req := &admissionv1.AdmissionRequest{
+				Kind:      metav1.GroupVersionKind{Group: test.target.group, Version: "v1", Kind: test.target.kind},
+				Name:      "somename",
+				Namespace: test.target.requestNamespace,
+			}
+			if obj != nil {
+				req.Object = *obj
+			}
+			if oldObject != nil {
+				req.OldObject = *oldObject
+			}
+			return req
+		}
+
+		expandedTests := []struct {
+			name    string
+			request *admissionv1.AdmissionRequest
+		}{
+			{name: fmt.Sprintf("%s_obj", test.name), request: makeRequest(raw.DeepCopy(), nil)},
+			{name: fmt.Sprintf("%s_oldObj", test.name), request: makeRequest(nil, raw.DeepCopy())},
+			{name: fmt.Sprintf("%s_obj_oldObj", test.name), request: makeRequest(raw.DeepCopy(), raw.DeepCopy())},
+		}
+
+		for _, subTest := range expandedTests {
+			t.Run(subTest.name, func(t *testing.T) {
+				filterCompiler, err := cel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				celOpts := cel.OptionalVariableDeclarations{HasParams: true}
+				filterCompiler.CompileAndStoreVariables(AllVariablesCEL(), celOpts, environment.StoredExpressions)
+				matcher := matchconditions.NewMatcher(filterCompiler.CompileCondition(MatchScopeCEL(), celOpts, environment.StoredExpressions), ptr.To[v1.FailurePolicyType](v1.Fail), "matchTest", "scope", test.name)
+
+				versionedAttributes, err := RequestToVersionedAttributes(subTest.request)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				constraint := &unstructured.Unstructured{Object: map[string]interface{}{}}
+				if test.setScope {
+					if err := unstructured.SetNestedField(constraint.Object, test.scope, "spec", "match", "scope"); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if err := shouldMatch(test.shouldMatch, false, matcher.Match(context.Background(), versionedAttributes, constraint, nil)); err != nil {
+					t.Error(err)
+				}
+				checkSpecializedMatch(t, MatchScopeV1Beta1(), constraint, subTest.request, test.shouldMatch, false)
+			})
+		}
+	}
+}
+
 func TestTemplateToPolicyDefinitionIgnoresExemptNamespaceNames(t *testing.T) {
 	template := newInlineTestTemplate(&schema.Source{
 		FailurePolicy: ptr.To("Fail"),

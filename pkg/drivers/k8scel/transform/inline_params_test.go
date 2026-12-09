@@ -602,7 +602,8 @@ func TestSpecializeMatchConditionsOmitsAbsentFields(t *testing.T) {
 		{name: "empty kinds", match: map[string]interface{}{"kinds": []interface{}{}}, want: 1},
 		{name: "null kinds", match: map[string]interface{}{"kinds": nil}, want: 1},
 		{name: "empty namespaces", match: map[string]interface{}{"namespaces": []interface{}{}}, want: 1},
-		{name: "all fields", match: map[string]interface{}{"kinds": nil, "name": "", "namespaces": nil, "excludedNamespaces": nil}, want: 4},
+		{name: "all fields", match: map[string]interface{}{"kinds": nil, "name": "", "namespaces": nil, "excludedNamespaces": nil, "scope": nil}, want: 5},
+		{name: "scope only", match: map[string]interface{}{"scope": "Namespaced"}, want: 1},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -648,6 +649,7 @@ func TestSpecializedMatchParity(t *testing.T) {
 		{condition: MatchNameGlobV1Beta1(), field: "name", values: []interface{}{nil, int64(1), "", "test", "test*", "*test*", "\u30c6\u30b9\u30c8*", "a\"b*", "["}},
 		{condition: MatchNamespacesGlobV1Beta1(), field: "namespaces", values: []interface{}{nil, "invalid", []interface{}{}, []interface{}{nil}, []interface{}{"test"}, []interface{}{"test*", "*-suffix"}, []interface{}{"*", "["}}},
 		{condition: MatchExcludedNamespacesGlobV1Beta1(), field: "excludedNamespaces", values: []interface{}{nil, "invalid", []interface{}{}, []interface{}{nil}, []interface{}{"test"}, []interface{}{"test*", "*-suffix"}, []interface{}{"*", "["}}},
+		{condition: MatchScopeV1Beta1(), field: "scope", values: []interface{}{nil, int64(1), "", "*", "Namespaced", "Cluster", "namespaced"}},
 	}
 	objects := []map[string]interface{}{
 		nil,

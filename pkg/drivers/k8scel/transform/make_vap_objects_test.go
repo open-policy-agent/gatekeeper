@@ -109,6 +109,10 @@ func TestTemplateToPolicyDefinition(t *testing.T) {
 							Name:       "gatekeeper_internal_match_kinds",
 							Expression: matchKinds,
 						},
+						{
+							Name:       "gatekeeper_internal_match_scope",
+							Expression: matchScope,
+						},
 					},
 					Validations: []admissionregistrationv1beta1.Validation{
 						{
@@ -431,7 +435,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 5, // 1 template + 4 standard matchers
+			expectedMatchConditions: 6, // 1 template + 5 standard matchers
 			expectedResourceRules:   1, // default wildcard rule
 			hasNamespaceSelector:    false,
 			hasObjectSelector:       false,
@@ -457,7 +461,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 5,
+			expectedMatchConditions: 6,
 			expectedResourceRules:   1,
 			hasNamespaceSelector:    false,
 			hasObjectSelector:       false,
@@ -486,7 +490,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 5,
+			expectedMatchConditions: 6,
 			expectedResourceRules:   1,
 			hasNamespaceSelector:    true,
 			hasObjectSelector:       true,
@@ -515,7 +519,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:       nil,
 			exemptedNamespaces:       nil,
-			expectedMatchConditions:  6, // 1 template + 4 standard + 1 webhook
+			expectedMatchConditions:  7, // 1 template + 5 standard + 1 webhook
 			expectedResourceRules:    1,
 			hasWebhookMatchCondition: true,
 		},
@@ -526,7 +530,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      []string{"kube-system", "kube-public"},
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 6, // 1 template + 4 standard + 1 excluded
+			expectedMatchConditions: 7, // 1 template + 5 standard + 1 excluded
 			expectedResourceRules:   1,
 			hasExcludedCondition:    true,
 		},
@@ -537,7 +541,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      []string{"gatekeeper-system"},
-			expectedMatchConditions: 5, // 1 template + 4 standard
+			expectedMatchConditions: 6, // 1 template + 5 standard
 			expectedResourceRules:   1,
 			hasExemptedCondition:    false,
 		},
@@ -548,7 +552,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      []string{"kube-system"},
 			exemptedNamespaces:      []string{"gatekeeper-system"},
-			expectedMatchConditions: 6, // 1 template + 4 standard + 1 excluded
+			expectedMatchConditions: 7, // 1 template + 5 standard + 1 excluded
 			expectedResourceRules:   1,
 			hasExcludedCondition:    true,
 			hasExemptedCondition:    false,
@@ -584,7 +588,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:       []string{"kube-system", "kube-public"},
 			exemptedNamespaces:       []string{"gatekeeper-system", "monitoring"},
-			expectedMatchConditions:  7, // 1 template + 4 standard + 1 webhook + 1 excluded
+			expectedMatchConditions:  8, // 1 template + 5 standard + 1 webhook + 1 excluded
 			expectedResourceRules:    1,
 			hasNamespaceSelector:     true,
 			hasWebhookMatchCondition: true,
@@ -617,7 +621,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 5,
+			expectedMatchConditions: 6,
 			expectedResourceRules:   2,
 		},
 		{
@@ -639,7 +643,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 5,
+			expectedMatchConditions: 6,
 			expectedResourceRules:   1,
 		},
 	}
@@ -1723,7 +1727,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				},
 			},
 			excludedNamespaces:  nil,
-			expectedConditions:  5, // 1 from source + 4 standard matchers
+			expectedConditions:  6, // 1 from source + 5 standard matchers
 			checkExcludedExists: false,
 		},
 		{
@@ -1734,7 +1738,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				},
 			},
 			excludedNamespaces:  []string{"kube-system", "default"},
-			expectedConditions:  6, // 1 from source + 4 standard + 1 excluded
+			expectedConditions:  7, // 1 from source + 5 standard + 1 excluded
 			checkExcludedExists: true,
 		},
 		{
@@ -1743,7 +1747,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				MatchConditions: []schema.MatchCondition{},
 			},
 			excludedNamespaces:  nil,
-			expectedConditions:  4, // 4 standard
+			expectedConditions:  5, // 5 standard
 			checkExcludedExists: false,
 		},
 		{
@@ -1755,7 +1759,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				},
 			},
 			excludedNamespaces:  []string{"kube-system"},
-			expectedConditions:  7, // 2 from source + 4 standard + 1 excluded
+			expectedConditions:  8, // 2 from source + 5 standard + 1 excluded
 			checkExcludedExists: true,
 		},
 	}
