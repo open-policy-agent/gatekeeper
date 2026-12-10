@@ -356,6 +356,9 @@ var replacements = map[string]string{
         {{- range .Values.metricsBackends}}
         - --metrics-backend={{ . }}
         {{- end }}
+        {{- with .Values.prometheusBindAddress }}
+        - --prometheus-bind-address={{ . }}
+        {{- end }}
         {{- if and (has "opentelemetry" .Values.metricsBackends) (hasKey .Values "otlpEndpoint") }}
         - --otlp-endpoint={{ .Values.otlpEndpoint }}
         {{- end }}
