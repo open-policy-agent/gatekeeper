@@ -106,7 +106,7 @@ spec:
         image: '{{ .Values.image.crdRepository }}'
           {{- else }}
           {{- /* A digest in image.release belongs to the gatekeeper image, so only its tag is used here. */}}
-        image: '{{ .Values.image.crdRepository }}:{{ .Values.image.release | splitList "@" | first }}'
+        image: '{{ .Values.image.crdRepository }}:{{ .Values.image.release | toString | splitList "@" | first }}'
           {{- end }}
         {{- end }}
         imagePullPolicy: '{{ .Values.image.pullPolicy }}'
