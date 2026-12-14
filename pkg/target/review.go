@@ -16,8 +16,29 @@ type AugmentedReview struct {
 	IsAdmission      bool
 }
 
+// AuditReview carries an already decoded resource from the audit manager.
+type AuditReview struct {
+	object      *unstructured.Unstructured
+	raw         []byte
+	namespace   *corev1.Namespace
+	source      types.SourceType
+	uncacheable bool
+}
+
+// NewAuditReview borrows obj, raw and ns for the duration of Review. Callers
+// must keep them read-only. If supplied, raw must be the JSON encoding of obj,
+// and the namespace review option must describe ns.
+func NewAuditReview(obj *unstructured.Unstructured, raw []byte, ns *corev1.Namespace, source types.SourceType) *AuditReview {
+	return &AuditReview{object: obj, raw: raw, namespace: ns, source: source}
+}
+
+// Cacheable reports whether any driver ruled out reusing this review's pass.
+// The caller must also check the policy revision and other audit inputs.
+func (a *AuditReview) Cacheable() bool { return !a.uncacheable }
+
 type gkReview struct {
 	admissionv1.AdmissionRequest
+	auditReview *AuditReview
 	namespace   *corev1.Namespace
 	source      types.SourceType
 	isAdmission bool
@@ -42,6 +63,22 @@ type parsedReviewObjects struct {
 
 func (g *gkReview) GetAdmissionRequest() *admissionv1.AdmissionRequest {
 	return &g.AdmissionRequest
+}
+
+// GetAuditObject lets CEL reuse the decoded audit inputs. Other reviews
+// continue to use the admission request's raw fields and namespace option.
+func (g *gkReview) GetAuditObject() (*unstructured.Unstructured, *corev1.Namespace) {
+	if g.auditReview == nil {
+		return nil, nil
+	}
+	return g.auditReview.object, g.namespace
+}
+
+// DisableAuditCache marks this object's review as dependent on unstable inputs.
+func (g *gkReview) DisableAuditCache() {
+	if g.auditReview != nil {
+		g.auditReview.uncacheable = true
+	}
 }
 
 func (g *gkReview) IsAdmissionRequest() bool {

@@ -207,6 +207,8 @@ spec:
             - --mutating-webhook-configuration-name={{ .Values.mutatingWebhookName }}
             - --audit-from-cache={{ .Values.auditFromCache }}
             - HELMSUBST_DEPLOYMENT_AUDIT_CHUNK_SIZE
+            - HELMSUBST_DEPLOYMENT_AUDIT_WORKERS
+            - HELMSUBST_DEPLOYMENT_AUDIT_INCREMENTAL
             - --audit-match-kind-only={{ .Values.auditMatchKindOnly }}
             - HELMSUBST_DEPLOYMENT_AUDIT_EMIT_EVENTS
             - HELMSUBST_EMIT_ADMISSION_AUDIT_ANNOTATIONS

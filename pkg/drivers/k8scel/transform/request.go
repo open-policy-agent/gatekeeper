@@ -15,7 +15,13 @@ import (
 )
 
 func RequestToVersionedAttributes(request *admissionv1.AdmissionRequest) (*admission.VersionedAttributes, error) {
-	wrapped, err := NewWrapper(request)
+	return RequestToVersionedAttributesWithObject(request, nil)
+}
+
+// RequestToVersionedAttributesWithObject reuses a predecoded request object
+// when available. OldObject and Options are always decoded from the request.
+func RequestToVersionedAttributesWithObject(request *admissionv1.AdmissionRequest, obj *unstructured.Unstructured) (*admission.VersionedAttributes, error) {
+	wrapped, err := newWrapper(request, obj)
 	if err != nil {
 		return nil, err
 	}
@@ -36,8 +42,14 @@ type RequestWrapper struct {
 }
 
 func NewWrapper(req *admissionv1.AdmissionRequest) (*RequestWrapper, error) {
+	return newWrapper(req, nil)
+}
+
+func newWrapper(req *admissionv1.AdmissionRequest, obj *unstructured.Unstructured) (*RequestWrapper, error) {
 	var object runtime.Object
-	if len(req.Object.Raw) != 0 {
+	if obj != nil {
+		object = obj
+	} else if len(req.Object.Raw) != 0 {
 		object = &unstructured.Unstructured{}
 		if err := json.Unmarshal(req.Object.Raw, object); err != nil {
 			return nil, fmt.Errorf("%w: could not unmarshal object", err)

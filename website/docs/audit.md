@@ -272,6 +272,16 @@ number of instances to run, please refer to [operations audit](operations.md#aud
 
 By default, audit will request each resource from the Kubernetes API during each audit cycle. To rely on the audit informer cache instead, use the flag `--audit-from-cache=true`. Note that this requires replication of Kubernetes resources into the audit cache before they can be evaluated against the enforced policies. Refer to the [Replicating data](sync.md) section for more information.
 
+### Parallel and incremental API audits
+
+A single audit replica can review multiple pages concurrently. Set `--audit-workers=4` (Helm `auditWorkers: 4`) to try four workers. The default is one. Gatekeeper finishes listing each kind before starting its reviews, then processes violations in page order. A single page uses one worker, including when the chunk size is zero. More workers can increase peak CPU, memory and concurrent external data requests. Monitor these alongside audit duration.
+
+Set `--audit-incremental=true` (Helm `auditIncremental: true`) to reuse successful reviews from the previous scan. This option is off by default. Gatekeeper still lists resources and checks exclusions every time. It keeps up to 250,000 successful object digests and their namespace versions in memory per scan. The current and previous sets can coexist. A restart starts with an empty cache.
+
+Gatekeeper rechecks violations, changes to resource JSON or namespace identity or version, and objects subject to expansion. Policy changes invalidate previous passes. Review statistics or any active policy that cannot safely reuse results cause a full scan. Examples include referential Rego, external data, time-dependent built-ins and CEL policies with an Ignore failure policy. CEL comprehensions also require reevaluation, except for a single `all()` per expression over a direct object field such as `object.spec.containers`. Gatekeeper checks that the field holds a list before caching a pass. Debug logs report how many successful reviews were reused and retained after an eligible scan.
+
+Both options apply only to API-based audits. They have no effect with `--audit-from-cache=true`.
+
 ### Disabling Audit
 
 If you want to completely disable the audit process (for example, to reduce CPU or Memory usage), you must be careful not to break other singleton operations like CRD generation and status aggregation, which are also handled by the audit pod.

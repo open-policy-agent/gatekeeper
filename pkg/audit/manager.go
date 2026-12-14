@@ -1,7 +1,6 @@
 package audit
 
 import (
-	"bufio"
 	"container/heap"
 	"context"
 	"encoding/json"
@@ -18,7 +17,6 @@ import (
 
 	"github.com/go-logr/logr"
 	constraintclient "github.com/open-policy-agent/frameworks/constraint/pkg/client"
-	"github.com/open-policy-agent/frameworks/constraint/pkg/client/reviews"
 	statusv1alpha1 "github.com/open-policy-agent/gatekeeper/v3/apis/status/v1alpha1"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/config/process"
 	exportController "github.com/open-policy-agent/gatekeeper/v3/pkg/controller/export"
@@ -26,7 +24,6 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/export"
 	exportutil "github.com/open-policy-agent/gatekeeper/v3/pkg/export/util"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/logging"
-	mutationtypes "github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/target"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
 	corev1 "k8s.io/api/core/v1"
@@ -69,6 +66,8 @@ var (
 	enableAuditTrigger           = flag.Bool("enable-audit-trigger", false, "(alpha) enable on-demand audits and AuditTrigger status reporting")
 	constraintViolationsLimit    = flag.Int("constraint-violations-limit", defaultConstraintViolationsLimit, "limit of number of violations per constraint. defaulted to 20 violations if unspecified")
 	auditChunkSize               = flag.Int("audit-chunk-size", defaultListLimit, "(alpha) Kubernetes API chunking List results when retrieving cluster resources using discovery client. defaulted to 500 if unspecified")
+	auditWorkers                 = flag.Int("audit-workers", 1, "(alpha) maximum number of concurrent API audit page reviews")
+	auditIncremental             = flag.Bool("audit-incremental", false, "(alpha) reuse successful API audit reviews for unchanged inputs and eligible policies")
 	auditFromCache               = flag.Bool("audit-from-cache", false, "audit synced resources from internal cache, bypassing direct queries to Kubernetes API server")
 	emitAuditEvents              = flag.Bool("emit-audit-events", false, "(alpha) emit Kubernetes events with detailed info for each violation from an audit")
 	auditEventsInvolvedNamespace = flag.Bool("audit-events-involved-namespace", false, "emit audit events for each violation in the involved objects namespace, the default (false) generates events in the namespace Gatekeeper is installed in. Audit events from cluster-scoped resources will still follow the default behavior")
@@ -94,6 +93,7 @@ type Manager struct {
 
 	// auditCache lists objects from the audit's cache if auditFromCache is enabled.
 	auditCache *CacheLister
+	passes     *passCache
 
 	expansionSystem *expansion.System
 	exportSystem    export.Exporter
@@ -213,30 +213,11 @@ func (lq *LimitQueue) Peek() *StatusViolation {
 	return sv
 }
 
-// nsCache is used for caching namespaces and their labels.
-type nsCache struct {
-	cache map[string]corev1.Namespace
-}
-
-func newNSCache() *nsCache {
-	return &nsCache{
-		cache: make(map[string]corev1.Namespace),
-	}
-}
-
-func (c *nsCache) Get(ctx context.Context, client client.Client, namespace string) (corev1.Namespace, error) {
-	if ns, ok := c.cache[namespace]; !ok {
-		if err := client.Get(ctx, types.NamespacedName{Name: namespace}, &ns); err != nil {
-			return corev1.Namespace{}, err
-		}
-		c.cache[namespace] = ns
-	}
-
-	return c.cache[namespace], nil
-}
-
 // New creates a new manager for audit.
 func New(mgr manager.Manager, deps *Dependencies) (*Manager, error) {
+	if *auditWorkers < 1 {
+		return nil, errors.New("audit-workers must be positive")
+	}
 	if exportutil.AuditExportEnabledForProcess() && deps.ExportSystem == nil {
 		return nil, errors.New("audit violation export requires an export system")
 	}
@@ -479,7 +460,7 @@ func (am *Manager) auditResources(
 		}
 	}
 
-	namespaceCache := newNSCache()
+	run := am.newReviewRun()
 
 	matchedKinds := make(map[string]bool)
 	if *auditMatchKindOnly {
@@ -561,19 +542,18 @@ func (am *Manager) auditResources(
 			// tracking number of folders created for this kind
 			folderCount := 0
 
-			objList := &unstructured.UnstructuredList{}
+			gvk := schema.GroupVersionKind{Group: gv.Group, Version: gv.Version, Kind: kind}
 			opts := &client.ListOptions{
 				Limit: int64(*auditChunkSize),
 			}
-			resourceVersion := ""
-			subPath := ""
+
 			for {
+				objList := &auditPage{}
 				objList.SetGroupVersionKind(schema.GroupVersionKind{
 					Group:   gv.Group,
 					Version: gv.Version,
 					Kind:    kind + "List",
 				})
-				objList.SetResourceVersion(resourceVersion)
 
 				err := am.client.List(ctx, objList, opts)
 				if err != nil {
@@ -589,7 +569,7 @@ func (am *Manager) auditResources(
 				}
 				// for each batch, create a parent folder
 				// prefix kind to avoid delays in removeall
-				subPath = fmt.Sprintf("%s_%d", kind, folderCount)
+				subPath := fmt.Sprintf("%s_%d", kind, folderCount)
 				parentDir := path.Join(*apiCacheDir, subPath)
 				if err := os.Mkdir(parentDir, 0o750); err != nil {
 					am.log.Error(err, "Unable to create parentDir", "parentDir", parentDir)
@@ -597,26 +577,8 @@ func (am *Manager) auditResources(
 					continue kindsLoop
 				}
 				folderCount++
-				itemsToReview := objList.Items[:0]
-				for index := range objList.Items {
-					isExcludedNamespace, err := am.skipExcludedNamespace(&objList.Items[index])
-					if err != nil {
-						log.Error(err, "error while excluding namespaces")
-						errs = appendAuditError(errs, fmt.Errorf("checking excluded namespace: %w", err))
-						continue
-					}
-
-					if isExcludedNamespace {
-						continue
-					}
-					itemsToReview = append(itemsToReview, objList.Items[index])
-				}
-
-				nextResourceVersion := objList.GetResourceVersion()
-				nextContinue := objList.GetContinue()
-				writeErr := am.writeUnstructuredList(parentDir, itemsToReview)
-				resourceVersion = nextResourceVersion
-				opts.Continue = nextContinue
+				writeErr := am.writePage(parentDir, gvk, objList)
+				opts.Continue = objList.GetContinue()
 				if writeErr != nil {
 					log.Error(writeErr, "error writing data to file")
 					errs = appendAuditError(errs, fmt.Errorf("writing audit spool: %w", writeErr))
@@ -635,7 +597,7 @@ func (am *Manager) auditResources(
 			}
 			// Loop through all subDirs to review all files for this kind.
 			am.log.V(logging.DebugLevel).Info("Reviewing objects for GVK", "group", gv.Group, "version", gv.Version, "kind", kind)
-			err = am.reviewObjects(ctx, kind, folderCount, namespaceCache, &coverage, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
+			err = am.reviewObjects(ctx, gvk, folderCount, run, &coverage, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
 			if err != nil {
 				errs = appendAuditError(errs, err)
 				continue
@@ -655,6 +617,10 @@ func (am *Manager) auditResources(
 		if len(clusterAPIResources) == 0 {
 			return errors.New("resource discovery returned no listable kinds")
 		}
+	}
+	if next := run.next; len(errs) == 0 && next != nil && am.opa.PolicyRevisionCurrent(next.revision) {
+		am.passes = next
+		am.log.V(logging.DebugLevel).Info("Incremental audit complete", "reused", next.hits, "cached", len(next.passes))
 	}
 	return errors.Join(errs...)
 }
@@ -681,15 +647,20 @@ func (am *Manager) auditFromCache(ctx context.Context) ([]Result, []error) {
 		return nil, appendAuditError(nil, fmt.Errorf("unable to build namespaces from cache: %w", err))
 	}
 
+	namespaceOpts := make(map[string]namespaceReview, len(nsMap))
+	for name, ns := range nsMap {
+		namespaceOpts[name] = am.namespaceReview(ns)
+	}
+	cluster := am.namespaceReview(nil)
 	var results []Result
 
 	var errs []error
 	for i := range objs {
 		// Prevent referencing loop variables directly.
 		obj := objs[i]
-		ns, exists := nsMap[obj.GetNamespace()]
+		ns, exists := namespaceOpts[obj.GetNamespace()]
 		if !exists {
-			ns = nil
+			ns = cluster
 		}
 
 		excluded, err := am.skipExcludedNamespace(&obj)
@@ -704,18 +675,8 @@ func (am *Manager) auditFromCache(ctx context.Context) ([]Result, []error) {
 			continue
 		}
 
-		au := &target.AugmentedUnstructured{
-			Object:    obj,
-			Namespace: ns,
-		}
-		opts := []reviews.ReviewOpt{
-			reviews.EnforcementPoint(util.AuditEnforcementPoint),
-			reviews.Stats(*logStatsAudit),
-		}
-		if opt := util.NamespaceReviewOpt(ns, am.log); opt != nil {
-			opts = append(opts, opt)
-		}
-		resp, err := am.opa.Review(ctx, au, opts...)
+		au := target.NewAuditReview(&obj, nil, ns.object, "")
+		resp, err := am.opa.Review(ctx, au, ns.opts...)
 		if err != nil {
 			am.log.Error(err, fmt.Sprintf("Unable to review object from audit cache %v %s/%s", obj.GroupVersionKind().String(), obj.GetNamespace(), obj.GetName()))
 			errs = appendAuditError(errs, fmt.Errorf("reviewing cached object %s %s/%s: %w", obj.GroupVersionKind(), obj.GetNamespace(), obj.GetName(), err))
@@ -768,129 +729,6 @@ type objectReviewCoverage struct {
 	deniedNamespace error
 }
 
-func (am *Manager) reviewObjects(ctx context.Context, kind string, folderCount int, nsCache *nsCache, coverage *objectReviewCoverage,
-	updateLists map[util.KindVersionName]*LimitQueue,
-	totalViolationsPerConstraint map[util.KindVersionName]int64,
-	totalViolationsPerEnforcementAction map[util.EnforcementAction]int64,
-	timestamp string,
-	auditExportPublishingState *auditExportPublishingState,
-) error {
-	var errs []error
-	for i := 0; i < folderCount; i++ {
-		// cache directory structure:
-		// apiCacheDir/kind_folderIndex/fileIndex
-		subDir := fmt.Sprintf("%s_%d", kind, i)
-		pDir := path.Join(*apiCacheDir, subDir)
-
-		files, err := am.getFilesFromDir(pDir, *auditChunkSize)
-		if err != nil {
-			am.log.Error(err, "Unable to get files from directory")
-			errs = appendAuditError(errs, fmt.Errorf("reading audit spool directory: %w", err))
-			continue
-		}
-		for _, fileName := range files {
-			filePath := path.Join(pDir, fileName)
-			err := am.forEachUnstructuredInFile(filePath, func(objFile *unstructured.Unstructured) {
-				objNs := objFile.GetNamespace()
-				var ns *corev1.Namespace
-				if objNs != "" {
-					nsRef, err := nsCache.Get(ctx, am.client, objNs)
-					if err != nil {
-						am.log.Error(err, "Unable to look up object namespace", "objNs", objNs)
-						readErr := fmt.Errorf("reading namespace %q for audit: %w", objNs, err)
-						if !*enableAuditTrigger && isForbiddenResourceRead(err) {
-							if coverage.deniedNamespace == nil {
-								coverage.deniedNamespace = boundedAuditError(readErr)
-							}
-						} else {
-							errs = appendAuditError(errs, readErr)
-						}
-						return
-					}
-					ns = &nsRef
-				}
-				augmentedObj := target.AugmentedUnstructured{
-					Object:    *objFile,
-					Namespace: ns,
-					Source:    mutationtypes.SourceTypeOriginal,
-				}
-
-				opts := []reviews.ReviewOpt{
-					reviews.EnforcementPoint(util.AuditEnforcementPoint),
-					reviews.Stats(*logStatsAudit),
-				}
-				if opt := util.NamespaceReviewOpt(ns, am.log); opt != nil {
-					opts = append(opts, opt)
-				}
-				resp, err := am.opa.Review(ctx, augmentedObj, opts...)
-				if err != nil {
-					am.log.Error(err, "Unable to review object from file", "fileName", fileName, "objNs", objNs)
-					errs = appendAuditError(errs, fmt.Errorf("reviewing object %s %s/%s: %w", objFile.GroupVersionKind(), objNs, objFile.GetName(), err))
-					return
-				}
-
-				// Expand object and review any resultant resources
-				base := &mutationtypes.Mutable{
-					Object:    objFile,
-					Namespace: ns,
-					Username:  "",
-					Source:    mutationtypes.SourceTypeOriginal,
-				}
-				resultants, err := am.expansionSystem.Expand(base)
-				if err != nil {
-					am.log.Error(err, "unable to expand object", "objName", objFile.GetName())
-					errs = appendAuditError(errs, fmt.Errorf("expanding object %s %s/%s: %w", objFile.GroupVersionKind(), objNs, objFile.GetName(), err))
-					return
-				}
-				for _, resultant := range resultants {
-					au := target.AugmentedUnstructured{
-						Object:    *resultant.Obj,
-						Namespace: ns,
-						Source:    mutationtypes.SourceTypeGenerated,
-					}
-					resultantOpts := []reviews.ReviewOpt{
-						reviews.EnforcementPoint(util.AuditEnforcementPoint),
-						reviews.Stats(*logStatsAudit),
-					}
-					if opt := util.NamespaceReviewOpt(ns, am.log); opt != nil {
-						resultantOpts = append(resultantOpts, opt)
-					}
-					resultantResp, err := am.opa.Review(ctx, au, resultantOpts...)
-					if err != nil {
-						am.log.Error(err, "Unable to review expanded object", "objName", (*resultant.Obj).GetName(), "objNs", ns)
-						errs = appendAuditError(errs, fmt.Errorf("reviewing expanded object %s: %w", resultant.Obj.GetName(), err))
-						continue
-					}
-					expansion.OverrideEnforcementAction(resultant.EnforcementAction, resultantResp)
-					expansion.AggregateResponses(resultant.TemplateName, resp, resultantResp)
-					expansion.AggregateStats(resultant.TemplateName, resp, resultantResp)
-				}
-
-				if *logStatsAudit {
-					logging.LogStatsEntries(
-						am.opa,
-						am.log.WithValues(logging.EventType, "audit_stats", logging.Semantic, true),
-						resp.StatsEntries,
-						"audit review request stats",
-					)
-				}
-
-				coverage.reviewed = true
-				if len(resp.Results()) > 0 {
-					results := ToResults(&augmentedObj.Object, resp)
-					am.addAuditResponsesToUpdateLists(updateLists, results, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
-				}
-			})
-			if err != nil {
-				am.log.Error(err, "Unable to get unstructured data from content in file", "fileName", fileName)
-				errs = appendAuditError(errs, fmt.Errorf("reading audit spool file %q: %w", filePath, err))
-				continue
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
 func (am *Manager) getFilesFromDir(directory string, batchSize int) (files []string, err error) {
 	files = []string{}
 	dir, err := os.Open(directory)
@@ -939,124 +777,6 @@ func (am *Manager) removeAllFromDir(directory string, batchSize int) error {
 		}
 	}
 	return nil
-}
-
-func (am *Manager) writeUnstructuredList(directory string, objects []unstructured.Unstructured) (err error) {
-	if len(objects) == 0 {
-		return nil
-	}
-
-	file, err := os.OpenFile(path.Join(directory, auditObjectsFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304
-	if err != nil {
-		return err
-	}
-	defer func() {
-		err = errors.Join(err, file.Close())
-	}()
-
-	writer := bufio.NewWriter(file)
-	if _, err := writer.WriteString("["); err != nil {
-		return err
-	}
-	wroteObject := false
-	for index := range objects {
-		jsonBytes, err := objects[index].MarshalJSON()
-		if err != nil {
-			return err
-		}
-		if wroteObject {
-			if _, err := writer.WriteString(","); err != nil {
-				return err
-			}
-		}
-		if _, err := writer.Write(jsonBytes); err != nil {
-			return err
-		}
-		wroteObject = true
-	}
-	if _, err := writer.WriteString("]"); err != nil {
-		return err
-	}
-	return writer.Flush()
-}
-
-func (am *Manager) forEachUnstructuredInFile(filePath string, handleObject func(*unstructured.Unstructured)) error {
-	file, err := os.Open(filePath) // #nosec G304
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	reader := bufio.NewReader(file)
-	firstByte, err := firstNonSpaceByte(reader)
-	if err != nil {
-		return err
-	}
-	if err := reader.UnreadByte(); err != nil {
-		return err
-	}
-
-	decoder := json.NewDecoder(reader)
-	if firstByte != '[' {
-		obj := &unstructured.Unstructured{Object: make(map[string]interface{})}
-		if err := decoder.Decode(obj); err != nil {
-			return err
-		}
-		handleObject(obj)
-		return nil
-	}
-
-	if _, err := decoder.Token(); err != nil {
-		return err
-	}
-	for decoder.More() {
-		obj := &unstructured.Unstructured{Object: make(map[string]interface{})}
-		if err := decoder.Decode(obj); err != nil {
-			return err
-		}
-		handleObject(obj)
-	}
-	_, err = decoder.Token()
-	return err
-}
-
-func firstNonSpaceByte(reader *bufio.Reader) (byte, error) {
-	for {
-		b, err := reader.ReadByte()
-		if err != nil {
-			return 0, err
-		}
-		switch b {
-		case ' ', '\n', '\r', '\t':
-			continue
-		default:
-			return b, nil
-		}
-	}
-}
-
-func (am *Manager) readUnstructured(jsonBytes []byte) (*unstructured.Unstructured, error) {
-	u := &unstructured.Unstructured{
-		Object: make(map[string]interface{}),
-	}
-	err := json.Unmarshal(jsonBytes, u)
-	if err != nil {
-		return nil, err
-	}
-	return u, nil
-}
-
-func (am *Manager) readUnstructuredList(jsonBytes []byte) ([]unstructured.Unstructured, error) {
-	var objects []unstructured.Unstructured
-	if err := json.Unmarshal(jsonBytes, &objects); err == nil {
-		return objects, nil
-	}
-
-	object, err := am.readUnstructured(jsonBytes)
-	if err != nil {
-		return nil, err
-	}
-	return []unstructured.Unstructured{*object}, nil
 }
 
 func (am *Manager) auditManagerLoop(ctx context.Context) {

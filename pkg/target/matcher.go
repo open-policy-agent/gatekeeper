@@ -80,6 +80,10 @@ func matchAny(m *Matcher, ns *corev1.Namespace, source types.SourceType, objs ..
 }
 
 func gkReviewToObject(req *gkReview) (*unstructured.Unstructured, *unstructured.Unstructured, *corev1.Namespace, error) {
+	if req.auditReview != nil {
+		return req.auditReview.object, nil, req.namespace, nil
+	}
+
 	req.parsedObjectsOnce.Do(func() {
 		req.parsedObjects.object, req.parsedObjects.err = unmarshalReviewObject("object", req.Object.Raw)
 		if req.parsedObjects.err != nil {

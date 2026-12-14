@@ -112,6 +112,10 @@ var replacements = map[string]string{
 
 	"- HELMSUBST_DEPLOYMENT_AUDIT_CHUNK_SIZE": `{{ if hasKey .Values "auditChunkSize" }}- --audit-chunk-size={{ .Values.auditChunkSize }}{{- end }}`,
 
+	"- HELMSUBST_DEPLOYMENT_AUDIT_WORKERS": `{{ if and (hasKey .Values "auditWorkers") (ne (toString .Values.auditWorkers) "1") }}- --audit-workers={{ .Values.auditWorkers }}{{- end }}`,
+
+	"- HELMSUBST_DEPLOYMENT_AUDIT_INCREMENTAL": `{{ if .Values.auditIncremental }}- --audit-incremental={{ .Values.auditIncremental }}{{- end }}`,
+
 	"- HELMSUBST_DEPLOYMENT_AUDIT_EMIT_EVENTS": `{{ if hasKey .Values "emitAuditEvents" }}- --emit-audit-events={{ .Values.emitAuditEvents }}{{- end }}`,
 
 	"- HELMSUBST_DEPLOYMENT_AUDIT_LOG_STATS_ADMISSION": `{{ if hasKey .Values "logStatsAudit" }}- --log-stats-audit={{ .Values.logStatsAudit }}{{- end }}`,

@@ -655,6 +655,56 @@ func unmatchedRawData() []byte {
 	return objData
 }
 
+func TestAuditReview(t *testing.T) {
+	h := &K8sValidationTarget{}
+	ns := makeNamespace("my-ns", map[string]string{"ns": "label"})
+	obj := makeNamespacedResource(schema.GroupVersionKind{Group: "some", Version: "v1", Kind: "Thing"}, ns.Name, "name", map[string]string{"obj": "label"})
+	raw, err := obj.MarshalJSON()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		source types.SourceType
+		raw    []byte
+	}{
+		{types.SourceTypeOriginal, raw},
+		{types.SourceTypeGenerated, nil},
+	} {
+		t.Run(string(tc.source), func(t *testing.T) {
+			handled, review, err := h.handleReview(NewAuditReview(obj, tc.raw, ns, tc.source))
+			if err != nil || !handled {
+				t.Fatalf("handleReview() returned handled=%t, err=%v", handled, err)
+			}
+			if review.IsAdmissionRequest() || review.source != tc.source {
+				t.Fatalf("got admission=%t source=%q", review.IsAdmissionRequest(), review.source)
+			}
+			if tc.raw != nil && &review.Object.Raw[0] != &tc.raw[0] {
+				t.Error("review did not reuse the supplied raw object")
+			}
+			original, err := augmentedUnstructuredToAdmissionRequest(AugmentedUnstructured{Object: *obj, Namespace: ns, Source: tc.source})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(original.AdmissionRequest, review.AdmissionRequest); diff != "" {
+				t.Errorf("admission request changed (-want +got):\n%s", diff)
+			}
+			got, old, gotNS, err := gkReviewToObject(review)
+			if err != nil || got != obj || old != nil || gotNS != ns {
+				t.Fatalf("matcher did not reuse audit inputs, err=%v", err)
+			}
+			if celObj, celNS := review.GetAuditObject(); celObj != obj || celNS != ns {
+				t.Fatal("CEL did not receive the audit inputs")
+			}
+			m := fooMatch()
+			m.Source = string(types.SourceTypeGenerated)
+			matched, err := (&Matcher{match: m}).Match(review)
+			if err != nil || matched != (tc.source == types.SourceTypeGenerated) {
+				t.Errorf("generated-only match=%t, err=%v", matched, err)
+			}
+		})
+	}
+}
+
 func TestMatcher_Match(t *testing.T) {
 	nsData, _ := json.Marshal(makeResource(schema.GroupVersionKind{Version: "v1", Kind: "Namespace"}, "foo").Object)
 

@@ -88,6 +88,17 @@ func (h *K8sValidationTarget) handleReview(obj interface{}) (bool, *gkReview, er
 	var review *gkReview
 
 	switch data := obj.(type) {
+	case *AuditReview:
+		if data == nil || data.object == nil {
+			return false, nil, errors.New("missing audit object")
+		}
+		review, err = unstructuredToAdmissionRequest(data.object, data.raw)
+		if err != nil {
+			return false, nil, err
+		}
+		review.auditReview = data
+		review.namespace = data.namespace
+		review.source = data.source
 	case admissionv1.AdmissionRequest:
 		review = &gkReview{AdmissionRequest: data}
 	case *admissionv1.AdmissionRequest:
@@ -117,12 +128,12 @@ func (h *K8sValidationTarget) handleReview(obj interface{}) (bool, *gkReview, er
 			return false, nil, err
 		}
 	case unstructured.Unstructured:
-		review, err = unstructuredToAdmissionRequest(&data)
+		review, err = unstructuredToAdmissionRequest(&data, nil)
 		if err != nil {
 			return false, nil, err
 		}
 	case *unstructured.Unstructured:
-		review, err = unstructuredToAdmissionRequest(data)
+		review, err = unstructuredToAdmissionRequest(data, nil)
 		if err != nil {
 			return false, nil, err
 		}
@@ -138,7 +149,7 @@ func (h *K8sValidationTarget) handleReview(obj interface{}) (bool, *gkReview, er
 }
 
 func augmentedUnstructuredToAdmissionRequest(obj AugmentedUnstructured) (*gkReview, error) {
-	review, err := unstructuredToAdmissionRequest(&obj.Object)
+	review, err := unstructuredToAdmissionRequest(&obj.Object, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -156,20 +167,22 @@ func augmentedUnstructuredToAdmissionRequest(obj AugmentedUnstructured) (*gkRevi
 	return review, nil
 }
 
-func unstructuredToAdmissionRequest(obj *unstructured.Unstructured) (*gkReview, error) {
-	resourceJSON, err := obj.MarshalJSON()
-	if err != nil {
-		return nil, fmt.Errorf("%w: unable to marshal JSON encoding of object", ErrRequestObject)
+func unstructuredToAdmissionRequest(obj *unstructured.Unstructured, raw []byte) (*gkReview, error) {
+	if obj == nil {
+		return nil, fmt.Errorf("%w: object is nil", ErrRequestObject)
+	}
+	if raw == nil {
+		var err error
+		raw, err = obj.MarshalJSON()
+		if err != nil {
+			return nil, fmt.Errorf("%w: unable to marshal JSON encoding of object", ErrRequestObject)
+		}
 	}
 
 	req := admissionv1.AdmissionRequest{
-		Kind: metav1.GroupVersionKind{
-			Group:   obj.GetObjectKind().GroupVersionKind().Group,
-			Version: obj.GetObjectKind().GroupVersionKind().Version,
-			Kind:    obj.GetObjectKind().GroupVersionKind().Kind,
-		},
+		Kind: metav1.GroupVersionKind(obj.GroupVersionKind()),
 		Object: runtime.RawExtension{
-			Raw: resourceJSON,
+			Raw: raw,
 		},
 		Name:      obj.GetName(),
 		Namespace: obj.GetNamespace(),

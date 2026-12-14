@@ -80,6 +80,8 @@ mutatingWebhookURL: null
 mutatingWebhookScope: "*"
 mutationAnnotations: false
 auditChunkSize: 500
+auditWorkers: 1
+auditIncremental: false
 logLevel: INFO
 logDenies: false
 logMutations: false
