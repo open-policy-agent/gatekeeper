@@ -66,8 +66,6 @@ var (
 	enableAuditTrigger           = flag.Bool("enable-audit-trigger", false, "(alpha) enable on-demand audits and AuditTrigger status reporting")
 	constraintViolationsLimit    = flag.Int("constraint-violations-limit", defaultConstraintViolationsLimit, "limit of number of violations per constraint. defaulted to 20 violations if unspecified")
 	auditChunkSize               = flag.Int("audit-chunk-size", defaultListLimit, "(alpha) Kubernetes API chunking List results when retrieving cluster resources using discovery client. defaulted to 500 if unspecified")
-	auditWorkers                 = flag.Int("audit-workers", 1, "(alpha) maximum number of concurrent API audit page reviews")
-	auditIncremental             = flag.Bool("audit-incremental", false, "(alpha) reuse successful API audit reviews for unchanged inputs and eligible policies")
 	auditFromCache               = flag.Bool("audit-from-cache", false, "audit synced resources from internal cache, bypassing direct queries to Kubernetes API server")
 	emitAuditEvents              = flag.Bool("emit-audit-events", false, "(alpha) emit Kubernetes events with detailed info for each violation from an audit")
 	auditEventsInvolvedNamespace = flag.Bool("audit-events-involved-namespace", false, "emit audit events for each violation in the involved objects namespace, the default (false) generates events in the namespace Gatekeeper is installed in. Audit events from cluster-scoped resources will still follow the default behavior")
@@ -215,9 +213,6 @@ func (lq *LimitQueue) Peek() *StatusViolation {
 
 // New creates a new manager for audit.
 func New(mgr manager.Manager, deps *Dependencies) (*Manager, error) {
-	if *auditWorkers < 1 {
-		return nil, errors.New("audit-workers must be positive")
-	}
 	if exportutil.AuditExportEnabledForProcess() && deps.ExportSystem == nil {
 		return nil, errors.New("audit violation export requires an export system")
 	}

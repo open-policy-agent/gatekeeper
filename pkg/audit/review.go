@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"runtime"
 	"sync"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client/reviews"
@@ -56,7 +57,7 @@ type namespaceEntry struct {
 
 func (am *Manager) newReviewRun() *reviewRun {
 	r := &reviewRun{namespaces: map[string]*namespaceEntry{"": {review: am.namespaceReview(nil)}}}
-	if *auditIncremental && !*logStatsAudit {
+	if am.opa != nil && !*logStatsAudit {
 		if rev, ok := am.opa.CacheablePolicyRevision(); ok {
 			r.next = &passCache{revision: rev, passes: make(map[passKey]*namespaceStamp)}
 			if am.passes != nil && am.passes.revision == rev {
@@ -252,6 +253,13 @@ func (am *Manager) reviewPage(ctx context.Context, run *reviewRun, gvk schema.Gr
 	}
 }
 
+// Bound in-flight reviews on large nodes, including concurrent requests to
+// external data providers. Recheck the Go CPU budget as each kind starts.
+func reviewWorkerCount(pages int) int {
+	const maxWorkers = 8
+	return min(pages, runtime.GOMAXPROCS(0), maxWorkers)
+}
+
 func (am *Manager) reviewObjects(ctx context.Context, gvk schema.GroupVersionKind, folderCount int, run *reviewRun, coverage *objectReviewCoverage,
 	updateLists map[util.KindVersionName]*LimitQueue,
 	totalViolationsPerConstraint map[util.KindVersionName]int64,
@@ -273,7 +281,7 @@ func (am *Manager) reviewObjects(ctx context.Context, gvk schema.GroupVersionKin
 			am.addAuditResponsesToUpdateLists(updateLists, result.results, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
 		}
 	}
-	workers := min(*auditWorkers, folderCount)
+	workers := reviewWorkerCount(folderCount)
 	if workers <= 1 {
 		for page := 0; page < folderCount && ctx.Err() == nil; page++ {
 			am.reviewPage(ctx, run, gvk, page, collect)

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -24,11 +25,18 @@ import (
 func configureReview(t *testing.T) {
 	t.Helper()
 	t.Cleanup(setAuditGlobalsForReviewTest(t))
-	workers, incremental := *auditWorkers, *auditIncremental
-	t.Cleanup(func() { *auditWorkers, *auditIncremental = workers, incremental })
 	*apiCacheDir = t.TempDir()
-	*auditWorkers = 4
-	*auditIncremental = true
+}
+
+func TestReviewWorkerCount(t *testing.T) {
+	previous := runtime.GOMAXPROCS(16)
+	defer runtime.GOMAXPROCS(previous)
+	require.Equal(t, 0, reviewWorkerCount(0))
+	require.Equal(t, 1, reviewWorkerCount(1))
+	require.Equal(t, 3, reviewWorkerCount(3))
+	require.Equal(t, 8, reviewWorkerCount(100))
+	runtime.GOMAXPROCS(2)
+	require.Equal(t, 2, reviewWorkerCount(100))
 }
 
 func TestParallelPageReview(t *testing.T) {
@@ -51,8 +59,9 @@ func TestParallelPageReview(t *testing.T) {
 		}
 		require.NoError(t, am.writeUnstructuredList(dir, items))
 	}
-	review := func(ctx context.Context, workers int) (reviewObjectsSummary, error) {
-		*auditWorkers = workers
+	review := func(ctx context.Context, procs int) (reviewObjectsSummary, error) {
+		previous := runtime.GOMAXPROCS(procs)
+		defer runtime.GOMAXPROCS(previous)
 		queues := map[util.KindVersionName]*LimitQueue{}
 		counts := map[util.KindVersionName]int64{}
 		actions := map[util.EnforcementAction]int64{}
