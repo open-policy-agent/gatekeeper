@@ -13,6 +13,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 )
 
@@ -160,6 +161,30 @@ func (s *System) Remove(id types.ID) error {
 
 func (s *System) GetConflicts(id types.ID) map[types.ID]bool {
 	return s.schemaDB.GetConflicts(id)
+}
+
+// HasCandidates checks whether a mutation could apply before the webhook
+// resolves the namespace. Unknown mutators still go through normal matching.
+func (s *System) HasCandidates(mutable *types.Mutable) bool {
+	s.mux.RLock()
+	defer s.mux.RUnlock()
+
+	if mutable == nil || mutable.Object == nil || s.candidateMutators.hasGVKChangingMutators() {
+		return true
+	}
+	gvk := mutable.Object.GroupVersionKind()
+	if gvk.Kind == "" || gvk.Version == "" {
+		return true
+	}
+	for _, id := range s.mutationCandidateIDs(mutable) {
+		m, ok := s.mutatorsMap[id].(interface {
+			MatchesKind(runtimeschema.GroupVersionKind) bool
+		})
+		if !ok || m.MatchesKind(gvk) {
+			return true
+		}
+	}
+	return false
 }
 
 // Mutate applies the mutation in place to the given object. Returns

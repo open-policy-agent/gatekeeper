@@ -259,8 +259,17 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	}
 	aRequest := arGetter.GetAdmissionRequest()
 	audit, _ := review.(auditObjectGetter)
-	var object *unstructured.Unstructured
+	var object, oldObject *unstructured.Unstructured
 	var namespace *corev1.Namespace
+	if audit != nil {
+		object, namespace = audit.GetAuditObject()
+	}
+	if object == nil {
+		audit = nil
+		if admission, ok := review.(admissionObjectGetter); ok {
+			object, oldObject, namespace = admission.GetAdmissionObjects()
+		}
+	}
 	// Gatekeeper sets Object to oldObject on DELETE requests
 	// however, Kubernetes does not do this for ValidatingAdmissionPolicy.
 	// in order for evaluation in both environments to behave identically,
@@ -268,11 +277,13 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	// the "if DELETE Object == OldObject" behavior should use the
 	// `variables.anyObject` variable instead.
 	if aRequest.Operation == admissionv1.Delete {
+		// Other drivers may still need the target's original delete review.
+		request := *aRequest
+		aRequest = &request
 		aRequest.Object = runtime.RawExtension{}
-	} else if audit != nil {
-		object, namespace = audit.GetAuditObject()
+		object = nil
 	}
-	versionedAttr, err := transform.RequestToVersionedAttributesWithObject(aRequest, object)
+	versionedAttr, err := transform.RequestToVersionedAttributesWithObjects(aRequest, object, oldObject)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +317,7 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			return nil, fmt.Errorf("nil validator for constraint template %v", strings.ToLower(constraint.GetKind()))
 		}
 
-		if object != nil {
+		if audit != nil && object != nil {
 			for _, path := range wrappedValidator.listPaths {
 				value, _, _ := unstructured.NestedFieldNoCopy(object.Object, path...)
 				if _, ok := value.([]any); !ok {
@@ -368,6 +379,10 @@ type ARGetter interface {
 type auditObjectGetter interface {
 	GetAuditObject() (*unstructured.Unstructured, *corev1.Namespace)
 	DisableAuditCache()
+}
+
+type admissionObjectGetter interface {
+	GetAdmissionObjects() (*unstructured.Unstructured, *unstructured.Unstructured, *corev1.Namespace)
 }
 
 type IsAdmissionGetter interface {

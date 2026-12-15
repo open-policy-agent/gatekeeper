@@ -397,6 +397,7 @@ func TestDriverAuditReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	audit := target.NewAuditReview(pod, raw, ns, types.SourceTypeOriginal)
+	webhook := target.AugmentedReview{AdmissionRequest: makeSimplePodReview(t).request, Namespace: ns, IsAdmission: true}
 	withNS := []reviews.ReviewOpt{reviews.Namespace(nsMap)}
 	wantWithNS := []string{static.Message, "test-pod:prod"}
 	for _, tc := range []struct {
@@ -405,6 +406,8 @@ func TestDriverAuditReview(t *testing.T) {
 		opts  []reviews.ReviewOpt
 		want  []string
 	}{
+		{"admission", webhook, withNS, wantWithNS},
+		{"admission without namespace option", webhook, nil, []string{static.Message, "test-pod:none"}},
 		{"audit", audit, withNS, wantWithNS},
 		{"no namespace option", audit, nil, []string{static.Message, "test-pod:none"}},
 		{"generated", target.NewAuditReview(pod, nil, ns, types.SourceTypeGenerated), withNS, wantWithNS},
@@ -426,6 +429,57 @@ func TestDriverAuditReview(t *testing.T) {
 			}
 			if !slices.Equal(messages, tc.want) {
 				t.Errorf("got messages %q, want %q", messages, tc.want)
+			}
+		})
+	}
+}
+
+func TestDriverAdmissionUsesMatchedObjects(t *testing.T) {
+	d, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := templateWithSource(t, &celSchema.Source{Validations: []celSchema.Validation{{
+		Expression: "oldObject.metadata.name == 'old' && (request.operation == 'DELETE' ? object == null : object.metadata.name == 'test-pod')",
+		Message:    "incorrect admission inputs",
+	}}})
+	if err := d.AddTemplate(t.Context(), ct); err != nil {
+		t.Fatal(err)
+	}
+	h := &target.K8sValidationTarget{}
+	c := makeSimpleConstraint("check")
+	if err := unstructured.SetNestedMap(c.Object, map[string]any{}, "spec", "match"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := h.ToMatcher(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, operation := range []admissionv1.Operation{admissionv1.Update, admissionv1.Delete} {
+		t.Run(string(operation), func(t *testing.T) {
+			req := makeSimplePodReview(t).request
+			req.Operation = operation
+			req.OldObject.Raw = []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"old"}}`)
+			_, review, err := h.HandleReview(target.AugmentedReview{AdmissionRequest: req, IsAdmission: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if matched, err := m.Match(review); err != nil || !matched {
+				t.Fatalf("match = %v, error = %v", matched, err)
+			}
+			// Re-decoding either field after matching would now fail.
+			getter, ok := review.(ARGetter)
+			if !ok {
+				t.Fatalf("unexpected review type %T", review)
+			}
+			ar := getter.GetAdmissionRequest()
+			ar.Object.Raw, ar.OldObject.Raw = []byte("{"), []byte("{")
+			resp, err := d.Query(t.Context(), target.Name, []*unstructured.Unstructured{c}, review)
+			if err != nil || len(resp.Results) != 0 {
+				t.Fatalf("review = %v, error = %v", resp, err)
+			}
+			if ar.Object.Raw == nil {
+				t.Error("CEL changed the request visible to other drivers")
 			}
 		})
 	}
@@ -487,6 +541,10 @@ func BenchmarkDriverQueryNamespaceConversion(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
+	_, webhook, err := h.HandleReview(target.AugmentedReview{AdmissionRequest: req.request, Namespace: ns, IsAdmission: true})
+	if err != nil {
+		b.Fatal(err)
+	}
 	for _, constraintCount := range []int{1, 10, 100, 1000} {
 		constraints := make([]*unstructured.Unstructured, constraintCount)
 		for i := 0; i < constraintCount; i++ {
@@ -497,6 +555,14 @@ func BenchmarkDriverQueryNamespaceConversion(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				if _, err := driver.Query(ctx, "SimpleCheck", constraints, req, reviews.Namespace(namespace)); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run("admission-namespace-present/constraints-"+strconv.Itoa(constraintCount), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := driver.Query(ctx, "SimpleCheck", constraints, webhook, reviews.Namespace(namespace)); err != nil {
 					b.Fatal(err)
 				}
 			}

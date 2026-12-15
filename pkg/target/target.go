@@ -79,6 +79,10 @@ func (h *K8sValidationTarget) ProcessData(obj interface{}) (bool, []string, inte
 }
 
 func (h *K8sValidationTarget) HandleReview(obj interface{}) (bool, interface{}, error) {
+	if query, ok := obj.(*kindScopeQuery); ok {
+		query.handled = true
+		return true, query, nil
+	}
 	return h.handleReview(obj)
 }
 

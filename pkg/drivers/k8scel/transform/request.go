@@ -21,7 +21,13 @@ func RequestToVersionedAttributes(request *admissionv1.AdmissionRequest) (*admis
 // RequestToVersionedAttributesWithObject reuses a predecoded request object
 // when available. OldObject and Options are always decoded from the request.
 func RequestToVersionedAttributesWithObject(request *admissionv1.AdmissionRequest, obj *unstructured.Unstructured) (*admission.VersionedAttributes, error) {
-	wrapped, err := newWrapper(request, obj)
+	return RequestToVersionedAttributesWithObjects(request, obj, nil)
+}
+
+// RequestToVersionedAttributesWithObjects borrows objects decoded during
+// matching. Missing inputs are decoded from the original request.
+func RequestToVersionedAttributesWithObjects(request *admissionv1.AdmissionRequest, obj, old *unstructured.Unstructured) (*admission.VersionedAttributes, error) {
+	wrapped, err := newWrapper(request, obj, old)
 	if err != nil {
 		return nil, err
 	}
@@ -42,10 +48,10 @@ type RequestWrapper struct {
 }
 
 func NewWrapper(req *admissionv1.AdmissionRequest) (*RequestWrapper, error) {
-	return newWrapper(req, nil)
+	return newWrapper(req, nil, nil)
 }
 
-func newWrapper(req *admissionv1.AdmissionRequest, obj *unstructured.Unstructured) (*RequestWrapper, error) {
+func newWrapper(req *admissionv1.AdmissionRequest, obj, old *unstructured.Unstructured) (*RequestWrapper, error) {
 	var object runtime.Object
 	if obj != nil {
 		object = obj
@@ -57,7 +63,9 @@ func newWrapper(req *admissionv1.AdmissionRequest, obj *unstructured.Unstructure
 	}
 
 	var oldObject runtime.Object
-	if len(req.OldObject.Raw) != 0 {
+	if old != nil {
+		oldObject = old
+	} else if len(req.OldObject.Raw) != 0 {
 		oldObject = &unstructured.Unstructured{}
 		if err := json.Unmarshal(req.OldObject.Raw, oldObject); err != nil {
 			return nil, fmt.Errorf("%w: could not unmarshal old object", err)

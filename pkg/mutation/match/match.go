@@ -10,6 +10,7 @@ import (
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -257,13 +258,16 @@ func namespacesMatch(match *Match, target *Matchable) (bool, error) {
 }
 
 func kindsMatch(match *Match, target *Matchable) (bool, error) {
-	if len(match.Kinds) == 0 {
-		return true, nil
+	return KindsMatch(match.Kinds, target.Object.GetObjectKind().GroupVersionKind()), nil
+}
+
+// KindsMatch checks just the group and kind criteria. An empty list matches all.
+func KindsMatch(kinds []Kinds, gvk schema.GroupVersionKind) bool {
+	if len(kinds) == 0 {
+		return true
 	}
 
-	gvk := target.Object.GetObjectKind().GroupVersionKind()
-
-	for _, kk := range match.Kinds {
+	for _, kk := range kinds {
 		kindMatches := len(kk.Kinds) == 0 || contains(kk.Kinds, Wildcard) || contains(kk.Kinds, gvk.Kind)
 		if !kindMatches {
 			continue
@@ -271,11 +275,11 @@ func kindsMatch(match *Match, target *Matchable) (bool, error) {
 
 		groupMatches := len(kk.APIGroups) == 0 || contains(kk.APIGroups, Wildcard) || contains(kk.APIGroups, gvk.Group)
 		if groupMatches {
-			return true, nil
+			return true
 		}
 	}
 
-	return false, nil
+	return false
 }
 
 func namesMatch(match *Match, target *Matchable) (bool, error) {

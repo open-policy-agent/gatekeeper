@@ -665,12 +665,12 @@ func TestAuditResourcesSkipsUnmatchedKindBeforeCleanup(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		var response interface{}
 		switch r.URL.Path {
-		case "/api":
+		case coreDiscoveryPath:
 			response = metav1.APIVersions{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIVersions"},
 				Versions: []string{"v1"},
 			}
-		case "/api/v1":
+		case coreV1DiscoveryPath:
 			coreResourcesDiscovered.Store(true)
 			response = metav1.APIResourceList{
 				GroupVersion: "v1",
@@ -681,7 +681,7 @@ func TestAuditResourcesSkipsUnmatchedKindBeforeCleanup(t *testing.T) {
 					Verbs:      metav1.Verbs{"list"},
 				}},
 			}
-		case "/apis":
+		case groupDiscoveryPath:
 			response = metav1.APIGroupList{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIGroupList"},
 			}

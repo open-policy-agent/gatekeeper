@@ -228,3 +228,45 @@ func TestAppendMutationWebhookIfEnabled(t *testing.T) {
 		})
 	}
 }
+
+func TestMutationCandidatesUseObjectKind(t *testing.T) {
+	sys := mutation.NewSystem(mutation.SystemOpts{})
+	h := &mutationHandler{
+		mutationSystem: sys,
+		webhookHandler: webhookHandler{
+			client: &errorNSGetter{}, reader: &errorNSGetter{}, processExcluder: process.New(),
+		},
+	}
+	req := admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Service"},
+		Namespace: "test", Operation: admissionv1.Create,
+		Object: runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"demo"}}`)},
+	}}
+	ctx := t.Context()
+	require.True(t, h.Handle(ctx, req).Allowed)
+	add := &mutationsunversioned.AssignMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "label"},
+		Spec: mutationsunversioned.AssignMetadataSpec{
+			Match:      match.Match{Kinds: []match.Kinds{{Kinds: []string{"Pod"}, APIGroups: []string{""}}}},
+			Location:   "metadata.labels.foo",
+			Parameters: mutationsunversioned.MetadataParameters{Assign: makeValue("bar")},
+		},
+	}
+	m, err := mutators.MutatorForAssignMetadata(add)
+	require.NoError(t, err)
+	require.NoError(t, sys.Upsert(m))
+	require.True(t, h.Handle(ctx, req).Allowed, "no namespace lookup for unrelated kinds")
+	// An inconsistent request header cannot suppress mutations of the actual object.
+	req.Object.Raw = []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo"}}`)
+	require.False(t, h.Handle(ctx, req).Allowed, "namespace lookup errors must still propagate for candidates")
+	h.client = &nsGetter{}
+	require.NotEmpty(t, h.Handle(ctx, req).Patches)
+	add.Spec.Match.Kinds[0].Kinds = []string{"*"}
+	m, err = mutators.MutatorForAssignMetadata(add)
+	require.NoError(t, err)
+	require.NoError(t, sys.Upsert(m))
+	req.Object.Raw = []byte(`{"apiVersion":"v1","kind":"Service","metadata":{"name":"demo"}}`)
+	require.NotEmpty(t, h.Handle(ctx, req).Patches)
+	require.NoError(t, sys.Remove(m.ID()))
+	require.Empty(t, h.Handle(ctx, req).Patches)
+}

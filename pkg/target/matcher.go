@@ -20,6 +20,11 @@ type Matcher struct {
 }
 
 func (m *Matcher) Match(review interface{}) (bool, error) {
+	if query, ok := review.(*kindScopeQuery); ok {
+		query.include(m.match)
+		// The scope query visits matchers without evaluating their policies.
+		return false, nil
+	}
 	if m.match == nil && m.compiledMatch == nil {
 		// No-op if Match unspecified.
 		return true, nil

@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -158,6 +159,7 @@ var _ admission.Handler = &validationHandler{}
 type validationHandler struct {
 	webhookHandler
 	opa                                     *constraintclient.Client
+	scope                                   atomic.Pointer[target.KindScope]
 	mutationSystem                          *mutation.System
 	expansionSystem                         *expansion.System
 	admissionExporter                       admissionViolationExporter
@@ -774,7 +776,6 @@ func (h *validationHandler) validateProvider(req *admission.Request) (bool, erro
 	return false, nil
 }
 
-// traceSwitch returns true if a request should be traced.
 func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Request) (*rtypes.Responses, error) {
 	// if we have a maximum number of concurrent serving goroutines, try to acquire
 	// a lock and block until we succeed
@@ -789,6 +790,11 @@ func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Re
 		}
 	}
 
+	trace, dump := h.tracingLevel(ctx, req)
+	if !trace && !*logStatsAdmission && h.skipUnmatchedReview(ctx, req) {
+		return rtypes.NewResponses(), nil
+	}
+
 	review, err := h.createReviewForRequest(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create augmentedReview: %w", err)
@@ -799,7 +805,6 @@ func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Re
 		return nil, err
 	}
 
-	trace, dump := h.tracingLevel(ctx, req)
 	resp, err := h.review(ctx, review, review.Namespace, trace, dump)
 	if err != nil {
 		return nil, fmt.Errorf("error reviewing resource %s: %w", req.Name, err)
@@ -816,6 +821,44 @@ func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Re
 	}
 
 	return resp, nil
+}
+
+// Exclude only kinds outside the installed webhook policies. A generated VAP
+// does not imply the webhook is redundant: an unscoped constraint applies to both.
+func (h *validationHandler) skipUnmatchedReview(ctx context.Context, req *admission.Request) bool {
+	if (req.Operation != admissionv1.Create && req.Operation != admissionv1.Update) ||
+		req.Kind.Kind == "" || req.Kind.Version == "" || h.isGatekeeperResource(req) || h.expansionSystem == nil {
+		return false
+	}
+	scope := h.scope.Load()
+	if !scope.IsCurrent(h.opa) {
+		scope = target.InspectKindScope(ctx, h.opa, util.WebhookEnforcementPoint)
+		if scope == nil {
+			return false
+		}
+		h.scope.Store(scope)
+	}
+	gvk := schema.GroupVersionKind(req.Kind)
+	if scope.Matches(gvk) || h.expansionSystem.HasTemplatesForGVK(gvk) {
+		return false
+	}
+	if !scope.IsEmpty() {
+		// Matchers use either payload's actual kind, which can differ from
+		// req.Kind. Let normal review handle ambiguous or malformed input.
+		if len(req.Object.Raw) == 0 {
+			return false
+		}
+		for _, raw := range [][]byte{req.Object.Raw, req.OldObject.Raw} {
+			if raw == nil {
+				continue
+			}
+			obj := &unstructured.Unstructured{}
+			if err := obj.UnmarshalJSON(raw); err != nil || obj.GroupVersionKind() != gvk {
+				return false
+			}
+		}
+	}
+	return scope.IsCurrent(h.opa)
 }
 
 func (h *validationHandler) expandRequest(req *admission.Request, review *target.AugmentedReview) ([]*expansion.Resultant, error) {

@@ -148,6 +148,17 @@ func (h *mutationHandler) Handle(ctx context.Context, req admission.Request) adm
 }
 
 func (h *mutationHandler) mutateRequest(ctx context.Context, req *admission.Request) admission.Response {
+	obj := unstructured.Unstructured{}
+	if err := obj.UnmarshalJSON(req.Object.Raw); err != nil {
+		h.log.Error(err, "failed to unmarshal", "object", string(req.Object.Raw))
+		return admission.Errored(int32(http.StatusInternalServerError), err)
+	}
+	mutable := &mutationtypes.Mutable{
+		Object:    &obj,
+		Username:  req.UserInfo.Username,
+		Source:    mutationtypes.SourceTypeOriginal,
+		Operation: req.Operation,
+	}
 	ns := &corev1.Namespace{}
 
 	// if the object being mutated is a namespace itself, we use it as namespace
@@ -164,6 +175,9 @@ func (h *mutationHandler) mutateRequest(ctx context.Context, req *admission.Requ
 			return admission.Errored(int32(http.StatusInternalServerError), errors.New("failed to cast namespace object"))
 		}
 	case req.Namespace != "":
+		if !h.mutationSystem.HasCandidates(mutable) {
+			return admission.Allowed("Resource was not mutated")
+		}
 		if err := h.client.Get(ctx, types.NamespacedName{Name: req.Namespace}, ns); err != nil {
 			if !k8serrors.IsNotFound(err) {
 				h.log.Error(err, "error retrieving namespace", "name", req.Namespace)
@@ -179,26 +193,13 @@ func (h *mutationHandler) mutateRequest(ctx context.Context, req *admission.Requ
 	default:
 		ns = nil
 	}
-	obj := unstructured.Unstructured{}
-	err := obj.UnmarshalJSON(req.Object.Raw)
-	if err != nil {
-		h.log.Error(err, "failed to unmarshal", "object", string(req.Object.Raw))
-		return admission.Errored(int32(http.StatusInternalServerError), err)
-	}
-
 	// It is possible for the namespace to not be populated on an object.
 	// Assign the namespace from the request object (which will have the appropriate
 	// value), then restore the original value at the end to avoid sending a namespace patch.
 	oldNS := obj.GetNamespace()
 	obj.SetNamespace(req.Namespace)
 
-	mutable := &mutationtypes.Mutable{
-		Object:    &obj,
-		Namespace: ns,
-		Username:  req.UserInfo.Username,
-		Source:    mutationtypes.SourceTypeOriginal,
-		Operation: req.Operation,
-	}
+	mutable.Namespace = ns
 	mutated, err := h.mutationSystem.Mutate(ctx, mutable)
 	if err != nil {
 		h.log.Error(err, "failed to mutate object", "object", string(req.Object.Raw))

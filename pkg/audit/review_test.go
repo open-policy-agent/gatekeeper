@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -91,6 +92,27 @@ func TestParallelPageReview(t *testing.T) {
 	require.ErrorContains(t, err, "reading audit spool file")
 }
 
+func TestPipelineRejectsViolationsFromPreviousPolicy(t *testing.T) {
+	configureReview(t)
+	am := newReviewObjectsTestManager(t, "tenant")
+	run := am.newReviewRun()
+	p := newKindPages(corev1.SchemeGroupVersion.WithKind("Pod"), *apiCacheDir)
+	require.NoError(t, os.Mkdir(p.batchDir(0), 0o750))
+	require.NoError(t, am.writeUnstructuredList(p.batchDir(0), []unstructured.Unstructured{auditTestPod("pod", "tenant")}))
+	p.publish()
+	constraint := fakes.DenyAllConstraint()
+	constraint.SetName("second")
+	_, err := am.opa.AddConstraint(t.Context(), constraint)
+	require.NoError(t, err)
+	p.finish(nil)
+
+	totals := map[util.EnforcementAction]int64{}
+	err = am.reviewStream(t.Context(), p, run, &objectReviewCoverage{}, map[util.KindVersionName]*LimitQueue{},
+		map[util.KindVersionName]int64{}, totals, "test", &auditExportPublishingState{})
+	require.ErrorContains(t, err, "audit policy changed")
+	require.Empty(t, totals)
+}
+
 func TestIncrementalReview(t *testing.T) {
 	configureReview(t)
 	am := newReviewObjectsTestManager(t, "tenant")
@@ -107,7 +129,7 @@ violation[{"msg":"bad"}] { input.review.object.metadata.name == "bad" }`}
 		t.Helper()
 		raw, err := obj.MarshalJSON()
 		require.NoError(t, err)
-		out := am.reviewItem(t.Context(), r, obj.GroupVersionKind(), raw)
+		out := am.reviewItem(t.Context(), r, obj.GroupVersionKind(), raw, r.next.record)
 		require.NoError(t, out.err)
 		require.True(t, out.reviewed)
 		require.Len(t, out.results, want)
@@ -138,16 +160,28 @@ violation[{"msg":"bad"}] { input.review.object.metadata.name == "bad" }`}
 	require.NoError(t, err)
 	review(warm, &pod, 1)
 	require.Equal(t, 1, warm.next.hits)
+	for _, keepPasses := range []bool{true, false} {
+		require.ErrorContains(t, am.finishReviewRun(warm, keepPasses), "audit policy changed")
+		require.Nil(t, am.passes)
+	}
 	am.passes = warm.next
 	require.Nil(t, am.newReviewRun().previous)
 	*logStatsAudit = true
-	require.Nil(t, am.newReviewRun().next)
+	stats := am.newReviewRun()
+	require.Nil(t, stats.next)
+	require.NoError(t, am.checkReviewPolicy(stats))
 	*logStatsAudit = false
 	tmpl.Spec.Targets[0].Code[0].Source.Value = map[string]any{"rego": `package example
 violation[{"msg":"time"}] { time.now_ns() == 0 }`}
 	_, err = am.opa.AddTemplate(t.Context(), tmpl)
 	require.NoError(t, err)
-	require.Nil(t, am.newReviewRun().next)
+	require.ErrorContains(t, am.finishReviewRun(stats, false), "audit policy changed")
+	dynamic := am.newReviewRun()
+	require.Nil(t, dynamic.next)
+	require.NoError(t, am.checkReviewPolicy(dynamic))
+	_, err = am.opa.AddTemplate(t.Context(), fakes.DenyAllRegoTemplate())
+	require.NoError(t, err)
+	require.ErrorContains(t, am.finishReviewRun(dynamic, false), "audit policy changed")
 }
 
 func TestIncrementalExpansion(t *testing.T) {
@@ -162,14 +196,14 @@ violation[{"msg":"generated"}] { input.review.kind.kind == "Pod" }`}
 	raw, err := obj.MarshalJSON()
 	require.NoError(t, err)
 	first := am.newReviewRun()
-	out := am.reviewItem(t.Context(), first, obj.GroupVersionKind(), raw)
+	out := am.reviewItem(t.Context(), first, obj.GroupVersionKind(), raw, first.next.record)
 	require.NoError(t, out.err)
 	require.Empty(t, out.results)
 	require.Len(t, first.next.passes, 1)
 	am.passes = first.next
 	require.NoError(t, am.expansionSystem.UpsertTemplate(fixtures.LoadTemplate(fixtures.TempExpDeploymentExpandsPods, t)))
 	second := am.newReviewRun()
-	out = am.reviewItem(t.Context(), second, obj.GroupVersionKind(), raw)
+	out = am.reviewItem(t.Context(), second, obj.GroupVersionKind(), raw, second.next.record)
 	require.NoError(t, out.err)
 	require.Len(t, out.results, 1)
 	require.Empty(t, second.next.passes)
@@ -233,4 +267,17 @@ func TestAuditPageUnstructuredContent(t *testing.T) {
 		names = append(names, obj.GetName())
 	}))
 	require.Equal(t, []string{"typed"}, names)
+}
+
+func (am *Manager) reviewObjects(ctx context.Context, gvk schema.GroupVersionKind, folderCount int, run *reviewRun, coverage *objectReviewCoverage,
+	updateLists map[util.KindVersionName]*LimitQueue,
+	totalViolationsPerConstraint map[util.KindVersionName]int64,
+	totalViolationsPerEnforcementAction map[util.EnforcementAction]int64,
+	timestamp string,
+	auditExportPublishingState *auditExportPublishingState,
+) error {
+	p := newKindPages(gvk, *apiCacheDir)
+	p.count = folderCount
+	p.finish(nil)
+	return am.reviewStream(ctx, p, run, coverage, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
 }

@@ -260,7 +260,7 @@ number of instances to run, please refer to [operations audit](operations.md#aud
 ## Configuring Audit
 
 - Audit violations per constraint: set `--constraint-violations-limit=123` (defaults to `20`). NOTE: This flag only impacts when gathering audit results using the constraint status model. If you want to export audit results via other means, please refer to [the export guide](export.md). Both approaches for getting audit violations can be configured independently and work simultaneously without any interference.
-- Audit chunk size: set `--audit-chunk-size=400` (defaults to `500`, `0` = infinite) Lower chunk size can reduce memory consumption of the auditing `Pod` but can increase the number requests to the Kubernetes API server.
+- The default `--audit-chunk-size=500` starts each resource kind at 500 objects. When the server reports how many objects remain, Gatekeeper can use the first page as a sample and start a fresh list with a fixed limit of up to 5,000 objects, targeting 4 MiB of JSON per page. If an enlarged response exceeds 8 MiB, Gatekeeper discards that attempt and restarts the kind at 500 objects per page. That scan does not populate the pass cache. The byte limit applies only to enlarged pages. Other positive values set a fixed page size. Use `0` to disable pagination.
 - Audit interval: set `--audit-interval=123` (defaults to every `60` seconds). Disable periodic audits by setting `--audit-interval=0`; `AuditTrigger` requests remain enabled.
 - Audit api server cache write to disk (Gatekeeper v3.7.0+): Starting from v3.7.0, by default, audit writes api server cache to the disk attached to the node. This reduces the memory consumption of the audit `pod`. If there are concerns with high IOPS, then switch audit to write cache to a tmpfs ramdisk instead. NOTE: write to ramdisk will increase memory footprint of the audit `pod`.  
   - helm install `--set audit.writeToRAMDisk=true` 
@@ -272,15 +272,17 @@ number of instances to run, please refer to [operations audit](operations.md#aud
 
 By default, audit will request each resource from the Kubernetes API during each audit cycle. To rely on the audit informer cache instead, use the flag `--audit-from-cache=true`. Note that this requires replication of Kubernetes resources into the audit cache before they can be evaluated against the enforced policies. Refer to the [Replicating data](sync.md) section for more information.
 
-### Parallel and incremental API audits
+### Parallel and incremental audits
 
-API-based audits automatically review up to eight pages of a resource kind concurrently. Gatekeeper limits concurrency to the number of pages and the Go runtime's current parallelism limit (`GOMAXPROCS`). It finishes listing each kind before reviewing it and processes violations in page order. A single page uses one worker, including when the chunk size is zero. Parallel reviews can increase peak CPU and memory use and concurrent requests to external data providers.
+Gatekeeper can list up to two kinds at once and spool the results to disk in batches of up to 500 objects. Unpaginated requests and fixed page sizes above 500 use one listing at a time. For policies eligible for reuse, review can start while the API server is still returning pages. Gatekeeper waits for a complete list before publishing violations for that kind. Reviews that use expansion or cannot reuse results wait for listing to finish.
 
-Gatekeeper automatically reuses successful reviews from the previous scan when all active policies allow it. It still lists resources and checks exclusions every time. Each scan retains up to 250,000 digests of passing objects and their namespace versions in memory. The current and previous sets can coexist. A restart starts with an empty cache.
+Up to eight workers review batches of one kind at a time. The Go runtime's parallelism limit (`GOMAXPROCS`) bounds both listing and review concurrency. Gatekeeper collects results in batch order. Allow space for two kinds on disk and account for increased peak CPU, memory and concurrent requests to external data providers.
+
+Gatekeeper automatically reuses successful reviews from the previous scan when all active policies allow it. It checks exclusions on every scan. Each scan retains up to 250,000 SHA-256 digests and the associated namespace versions in memory. An unchanged batch of passing objects with the same namespace input needs only one digest. A change to that batch can cause the entire batch to be reviewed again. Mixed batches can retain individual passes. The current and previous sets can coexist. A restart clears the cache.
 
 Gatekeeper rechecks violations, changes to resource JSON or namespace identity or version, and objects subject to expansion. Policy changes invalidate previous passes. Review statistics or any active policy that cannot safely reuse results cause a full scan. Examples include referential Rego, external data, time-dependent built-ins and CEL policies with an Ignore failure policy. CEL comprehensions also require reevaluation, except for a single `all()` per expression over a direct object field such as `object.spec.containers`. Gatekeeper checks that the field holds a list before caching a pass. Debug logs report how many successful reviews were reused and retained after an eligible scan.
 
-Audits using `--audit-from-cache=true` do not use parallel page reviews or reuse previous results.
+With `--audit-from-cache=true`, Gatekeeper checks the full snapshot of synced resources on every scan and reuses individual passes when the object and namespace inputs are unchanged. This mode has no parallel page reviews. Only synced resources are covered.
 
 ### Disabling Audit
 
@@ -292,9 +294,9 @@ Instead of completely removing the audit deployment (e.g., by setting `disableAu
 
 ### Audit using kinds specified in the constraints only
 
-By default, Gatekeeper will audit all resources in the cluster. This operation can take some time depending on the number of resources.
+By default, Gatekeeper discovers listable resources and checks the group and kind selectors of the policies loaded for audit. When it can rule out a match, it requests just one object to check access. If the policy scope changes during that request or cannot be determined, Gatekeeper lists the kind normally. Resources used by expansion templates remain in scope.
 
-If all of your constraints match against specific kinds (e.g. "match only pods"), then you can speed up audit runs by setting `--audit-match-kind-only=true` flag. This will only check resources of the kinds specified in all [constraints](howto.md#constraints) defined in the cluster.
+With `--audit-match-kind-only=true`, Gatekeeper instead uses the kind names in the cluster's [constraints](howto.md#constraints) and skips requests for other kinds unless they are expansion sources.
 
 For example, defining this constraint will only audit `Pod` kind:
 
@@ -311,7 +313,7 @@ spec:
 ...
 ```
 
-If any of the [constraints](howto.md#constraints) do not specify `kinds`, it will be equivalent to not setting `--audit-match-kind-only` flag (`false` by default), and will fall back to auditing all resources in the cluster.
+With this flag enabled, a constraint that omits `kinds` causes Gatekeeper to list all kinds.
 
 ### Opt-out of Audit in constraints
 
@@ -341,4 +343,4 @@ Find out more about different [enforcement points](enforcement-points.md) in Gat
 
 ## Audit UserInfo
 
-When using `input.review.userInfo`, *NOTE* the request's user's information, such as `username`, `uid`, `groups`, `extra`, cannot be populated by Kubernetes for audit reviews and therefore constraint templates that rely on `userInfo` are not auditable. It is up to the rego author to handle the case where `userInfo` is unset and empty in order to avoid every matching resource being reported as violating resources. 
+When using `input.review.userInfo`, *NOTE* the request's user's information, such as `username`, `uid`, `groups`, `extra`, cannot be populated by Kubernetes for audit reviews and therefore constraint templates that rely on `userInfo` are not auditable. It is up to the rego author to handle the case where `userInfo` is unset and empty in order to avoid every matching resource being reported as violating resources.

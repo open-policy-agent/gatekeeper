@@ -70,9 +70,7 @@ Memory usage will increase/decrease as `--constraint-violations-limit` is increa
 
 ## Audit Chunk Size
 
-The `--audit-chunk-size` flags tells Gatekeeper to request lists of objects from the API server to be paginated
-rather than listing all instances at once. Setting this can reduce maximum memory usage, particularly if you
-have a cluster with a lot of objects of a specific kind, or a particular kind that has very large objects (say config maps).
+The default `--audit-chunk-size=500` lets Gatekeeper [adapt page sizes](audit.md#configuring-audit) for small objects. A smaller fixed size can reduce peak memory usage for large objects such as ConfigMaps. A value of `0` requests an entire kind in one response.
 
 One caveat about `--audit-chunk-size` is that the K8s API server returns a resumption token for list requests. This
 token is only valid for a short window (~O(minutes)) and the listing of all objects for a given kind must be completed
@@ -90,4 +88,4 @@ of config that can be ignored due to being out-of-scope. Some caveats:
 
 * If a constraint is added that matches against all kinds (say a label constraint), the benefit will be eliminated. If
   you are relying on this flag, it's important to make sure all constraints added to the cluster have `spec.match.kind`
-  specified. 
+  specified.

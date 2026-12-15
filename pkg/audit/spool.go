@@ -2,11 +2,14 @@ package audit
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 
@@ -25,6 +28,38 @@ type auditPage struct {
 	rawItems []json.RawMessage
 }
 
+func (p *auditPage) itemCount() int {
+	if len(p.Items) > 0 {
+		return len(p.Items)
+	}
+	return len(p.rawItems)
+}
+
+func (p *auditPage) rawSize() int {
+	var size int
+	for _, raw := range p.rawItems {
+		size += len(raw)
+	}
+	return size
+}
+
+// batch shares immutable items with the LIST page until they are spooled.
+func (p *auditPage) batch(lo, hi int) *auditPage {
+	b := *p
+	if len(p.Items) > 0 {
+		b.Items = p.Items[lo:hi:hi]
+	} else {
+		b.rawItems = p.rawItems[lo:hi:hi]
+	}
+	return &b
+}
+
+// Non-JSON serializers such as CBOR populate the embedded list directly.
+func (p *auditPage) SetUnstructuredContent(content map[string]interface{}) {
+	p.rawItems = nil
+	p.UnstructuredList.SetUnstructuredContent(content)
+}
+
 func (p *auditPage) UnmarshalJSON(data []byte) error {
 	var list struct {
 		metav1.TypeMeta `json:",inline"`
@@ -38,29 +73,22 @@ func (p *auditPage) UnmarshalJSON(data []byte) error {
 	if list.Kind == "" || list.APIVersion == "" {
 		return errors.New("invalid audit list response")
 	}
+	*p = auditPage{rawItems: list.Items}
 	p.SetGroupVersionKind(list.GroupVersionKind())
 	p.SetContinue(list.Metadata.Continue)
-	p.rawItems = list.Items
+	p.SetRemainingItemCount(list.Metadata.RemainingItemCount)
 	return nil
 }
+
+// A non-JSON marker distinguishes framed pages from older JSON files. Each
+// item has a varint byte length. A zero length marks a complete page, so
+// truncation between objects is also an error.
+const spoolMarker byte = 0x1e
 
 // Check exclusions before writing any resource to disk. When configured,
 // decode only the identity fields needed by the process excluder.
 func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page *auditPage) (err error) {
-	// Non-JSON serializers such as CBOR use SetUnstructuredContent instead
-	// of UnmarshalJSON, populating the embedded list directly.
-	items := page.rawItems
-	if len(page.Items) != 0 {
-		items = make([]json.RawMessage, len(page.Items))
-		for i := range page.Items {
-			data, err := page.Items[i].MarshalJSON()
-			if err != nil {
-				return err
-			}
-			items[i] = data
-		}
-	}
-	if len(items) == 0 {
+	if page.itemCount() == 0 {
 		return nil
 	}
 	file, err := os.OpenFile(path.Join(directory, auditObjectsFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304
@@ -68,13 +96,24 @@ func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page
 		return err
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
-	w := bufio.NewWriter(file)
-	if err := w.WriteByte('['); err != nil {
+	w := bufio.NewWriterSize(file, 32<<10)
+	if err := w.WriteByte(spoolMarker); err != nil {
 		return err
 	}
 	excluded := am.processExcluder != nil && am.processExcluder.HasExclusions(process.Audit)
-	first := true
-	for _, raw := range items {
+	for i := range page.itemCount() {
+		var raw []byte
+		if len(page.Items) != 0 {
+			raw, err = page.Items[i].MarshalJSON()
+			if err != nil {
+				return err
+			}
+		} else {
+			raw = page.rawItems[i]
+		}
+		if len(raw) == 0 {
+			return errors.New("empty audit spool item")
+		}
 		if excluded {
 			var id struct {
 				metav1.TypeMeta `json:",inline"`
@@ -98,35 +137,40 @@ func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page
 				continue
 			}
 		}
-		if !first {
-			if err := w.WriteByte(','); err != nil {
-				return err
-			}
+		if _, err := w.Write(binary.AppendUvarint(w.AvailableBuffer(), uint64(len(raw)))); err != nil {
+			return err
 		}
 		if _, err := w.Write(raw); err != nil {
 			return err
 		}
-		first = false
 	}
-	if err := w.WriteByte(']'); err != nil {
+	if err := w.WriteByte(0); err != nil {
 		return err
 	}
 	return w.Flush()
 }
 
 // Read one item per worker at a time, including when the chunk size is unlimited.
-// Accept legacy single-object spool files in addition to page arrays.
+// The raw bytes are borrowed and only valid until handle returns.
 func readSpool(ctx context.Context, filePath string, handle func(json.RawMessage)) error {
 	file, err := os.Open(filePath) // #nosec G304
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	reader := bufio.NewReader(file)
+	return readSpoolReader(ctx, file, handle)
+}
+
+func readSpoolReader(ctx context.Context, r io.Reader, handle func(json.RawMessage)) error {
+	reader := bufio.NewReaderSize(r, 32<<10)
 	first, err := firstNonSpaceByte(reader)
 	if err != nil {
 		return err
 	}
+	if first == spoolMarker {
+		return readFrames(ctx, reader, handle)
+	}
+	// Legacy spool files contain single JSON objects or page arrays.
 	if err := reader.UnreadByte(); err != nil {
 		return err
 	}
@@ -158,6 +202,39 @@ func readSpool(ctx context.Context, filePath string, handle func(json.RawMessage
 		return errors.New("unexpected trailing data in audit spool")
 	}
 	return nil
+}
+
+func readFrames(ctx context.Context, reader *bufio.Reader, handle func(json.RawMessage)) error {
+	var item bytes.Buffer
+	limited := &io.LimitedReader{R: reader}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		size, err := binary.ReadUvarint(reader)
+		if err != nil {
+			return err
+		}
+		if size == 0 {
+			if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				return errors.New("unexpected trailing data in audit spool")
+			}
+			return nil
+		}
+		// Grow on bytes actually read, never on a potentially corrupt length.
+		if size > math.MaxInt64 {
+			return errors.New("invalid audit spool item length")
+		}
+		limited.N = int64(size)
+		item.Reset()
+		if _, err := item.ReadFrom(limited); err != nil {
+			return err
+		}
+		if limited.N != 0 {
+			return io.ErrUnexpectedEOF
+		}
+		handle(item.Bytes())
+	}
 }
 
 func firstNonSpaceByte(reader *bufio.Reader) (byte, error) {

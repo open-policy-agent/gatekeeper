@@ -2,7 +2,6 @@ package audit
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +44,7 @@ func (am *Manager) namespaceReview(ns *corev1.Namespace) namespaceReview {
 type reviewRun struct {
 	mu             sync.Mutex
 	namespaces     map[string]*namespaceEntry
+	revision       uint64
 	previous, next *passCache
 }
 
@@ -57,9 +57,11 @@ type namespaceEntry struct {
 
 func (am *Manager) newReviewRun() *reviewRun {
 	r := &reviewRun{namespaces: map[string]*namespaceEntry{"": {review: am.namespaceReview(nil)}}}
-	if am.opa != nil && !*logStatsAudit {
-		if rev, ok := am.opa.CacheablePolicyRevision(); ok {
-			r.next = &passCache{revision: rev, passes: make(map[passKey]*namespaceStamp)}
+	if am.opa != nil {
+		rev, cacheable := am.opa.CacheablePolicyRevision()
+		r.revision = rev
+		if cacheable && !*logStatsAudit {
+			r.next = &passCache{revision: rev, passes: make(map[passKey]passEntry)}
 			if am.passes != nil && am.passes.revision == rev {
 				r.previous = am.passes
 			}
@@ -67,6 +69,25 @@ func (am *Manager) newReviewRun() *reviewRun {
 	}
 	am.passes = nil
 	return r
+}
+
+func (am *Manager) checkReviewPolicy(run *reviewRun) error {
+	if am.opa != nil && !am.opa.PolicyRevisionCurrent(run.revision) {
+		return errors.New("audit policy changed during review")
+	}
+	return nil
+}
+
+func (am *Manager) finishReviewRun(run *reviewRun, keepPasses bool) error {
+	// Never publish constraint status from a mix of policy revisions.
+	if err := am.checkReviewPolicy(run); err != nil {
+		return err
+	}
+	if next := run.next; keepPasses && next != nil {
+		am.passes = next
+		am.log.V(logging.DebugLevel).Info("Incremental audit complete", "reused", next.hits, "cached", len(next.passes))
+	}
+	return nil
 }
 
 func (r *reviewRun) namespace(ctx context.Context, am *Manager, name string) (namespaceReview, error) {
@@ -91,72 +112,6 @@ func (r *reviewRun) namespace(ctx context.Context, am *Manager, name string) (na
 	return entry.review, nil
 }
 
-// A cache holds only exact JSON digests and namespace versions. Never keep
-// resource bodies, violations or review errors across scans.
-const maxCachedPasses = 250000
-
-type namespaceStamp struct {
-	name    string
-	uid     types.UID
-	version string
-}
-
-type passKey [sha256.Size]byte
-
-type passCache struct {
-	revision uint64
-	mu       sync.Mutex
-	passes   map[passKey]*namespaceStamp
-	hits     int
-}
-
-func (p *passCache) record(key passKey, stamp *namespaceStamp, reused bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if reused {
-		p.hits++
-	}
-	if len(p.passes) < maxCachedPasses {
-		p.passes[key] = stamp
-	}
-}
-
-// Include the LIST type because built-in resources can omit their own GVK.
-func objectDigest(gvk schema.GroupVersionKind, raw []byte) passKey {
-	h := sha256.New()
-	h.Write([]byte(gvk.String()))
-	h.Write([]byte{0})
-	h.Write(raw)
-	var key passKey
-	h.Sum(key[:0])
-	return key
-}
-
-func (r *reviewRun) reuse(ctx context.Context, am *Manager, gvk schema.GroupVersionKind, key passKey) (reviewOutcome, bool) {
-	if r.previous == nil {
-		return reviewOutcome{}, false
-	}
-	stamp, found := r.previous.passes[key]
-	if !found {
-		return reviewOutcome{}, false
-	}
-	if stamp != nil {
-		ns, err := r.namespace(ctx, am, stamp.name)
-		if err != nil {
-			return am.namespaceFailure(stamp.name, err), true
-		}
-		if ns.stamp == nil || *ns.stamp != *stamp {
-			return reviewOutcome{}, false
-		}
-		stamp = ns.stamp
-	}
-	if am.expansionSystem.HasTemplatesForGVK(gvk) || !am.opa.PolicyRevisionCurrent(r.previous.revision) {
-		return reviewOutcome{}, false
-	}
-	r.next.record(key, stamp, true)
-	return reviewOutcome{reviewed: true}, true
-}
-
 type reviewOutcome struct {
 	results         []Result
 	err             error
@@ -174,11 +129,11 @@ func (am *Manager) namespaceFailure(name string, err error) reviewOutcome {
 	return reviewOutcome{err: readErr}
 }
 
-func (am *Manager) reviewItem(ctx context.Context, run *reviewRun, gvk schema.GroupVersionKind, raw json.RawMessage) reviewOutcome {
+func (am *Manager) reviewItem(ctx context.Context, run *reviewRun, gvk schema.GroupVersionKind, raw json.RawMessage, record recordPass) reviewOutcome {
 	var key passKey
 	if run.next != nil {
-		key = objectDigest(gvk, raw)
-		if outcome, done := run.reuse(ctx, am, gvk, key); done {
+		key = objectDigest(gvk, objectInput, raw)
+		if outcome, done := run.reuse(ctx, am, gvk, key, record); done {
 			return outcome
 		}
 	}
@@ -219,13 +174,14 @@ func (am *Manager) reviewItem(ctx context.Context, run *reviewRun, gvk schema.Gr
 	results := ToResults(obj, resp)
 	if run.next != nil && review.Cacheable() && len(results) == 0 && len(resultants) == 0 && len(errs) == 0 &&
 		(name == "" || ns.stamp != nil) && obj.GroupVersionKind() == gvk && ctx.Err() == nil {
-		run.next.record(key, ns.stamp, false)
+		record(key, passEntry{ns.stamp, 1}, 0)
 	}
 	return reviewOutcome{reviewed: true, results: results, err: errors.Join(errs...)}
 }
 
-func (am *Manager) reviewPage(ctx context.Context, run *reviewRun, gvk schema.GroupVersionKind, page int, emit func(reviewOutcome)) {
-	dir := path.Join(*apiCacheDir, fmt.Sprintf("%s_%d", gvk.Kind, page))
+func (am *Manager) reviewPage(ctx context.Context, run *reviewRun, p *kindPages, page int, emit func(reviewOutcome)) {
+	dir := p.batchDir(page)
+	gvk := p.gvk
 	files, err := am.getFilesFromDir(dir, *auditChunkSize)
 	if err != nil {
 		emit(reviewOutcome{err: fmt.Errorf("reading audit spool directory: %w", err)})
@@ -234,8 +190,7 @@ func (am *Manager) reviewPage(ctx context.Context, run *reviewRun, gvk schema.Gr
 	reviewed := false
 	for _, name := range files {
 		file := path.Join(dir, name)
-		err := readSpool(ctx, file, func(raw json.RawMessage) {
-			result := am.reviewItem(ctx, run, gvk, raw)
+		err := am.reviewFile(ctx, run, gvk, file, func(result reviewOutcome) {
 			reviewed = reviewed || result.reviewed
 			if len(result.results) > 0 || result.err != nil || result.deniedNamespace != nil {
 				emit(result)
@@ -253,22 +208,39 @@ func (am *Manager) reviewPage(ctx context.Context, run *reviewRun, gvk schema.Gr
 	}
 }
 
+const maxReviewWorkers = 8
+
 // Bound in-flight reviews on large nodes, including concurrent requests to
 // external data providers. Recheck the Go CPU budget as each kind starts.
 func reviewWorkerCount(pages int) int {
-	const maxWorkers = 8
-	return min(pages, runtime.GOMAXPROCS(0), maxWorkers)
+	return min(pages, runtime.GOMAXPROCS(0), maxReviewWorkers)
 }
 
-func (am *Manager) reviewObjects(ctx context.Context, gvk schema.GroupVersionKind, folderCount int, run *reviewRun, coverage *objectReviewCoverage,
+func (am *Manager) reviewStream(ctx context.Context, p *kindPages, run *reviewRun, coverage *objectReviewCoverage,
 	updateLists map[util.KindVersionName]*LimitQueue,
 	totalViolationsPerConstraint map[util.KindVersionName]int64,
 	totalViolationsPerEnforcementAction map[util.EnforcementAction]int64,
 	timestamp string,
 	auditExportPublishingState *auditExportPublishingState,
 ) error {
+	gvk := p.gvk
 	var errs []error
+	var policyErr error
 	collect := func(result reviewOutcome) {
+		// Only commit violations or errors once the complete kind snapshot
+		// is available. The lister can finish while worker queues are full.
+		if result.err != nil || result.deniedNamespace != nil || len(result.results) > 0 {
+			<-p.done
+			if p.err != nil || policyErr != nil {
+				return
+			}
+			// Check after the wait, before emitting logs, events or exports.
+			// Keep draining workers even when we discard their results.
+			if policyErr = am.checkReviewPolicy(run); policyErr != nil {
+				errs = appendAuditError(errs, policyErr)
+				return
+			}
+		}
 		coverage.reviewed = coverage.reviewed || result.reviewed
 		if result.deniedNamespace != nil && coverage.deniedNamespace == nil {
 			coverage.deniedNamespace = boundedAuditError(result.deniedNamespace)
@@ -281,10 +253,18 @@ func (am *Manager) reviewObjects(ctx context.Context, gvk schema.GroupVersionKin
 			am.addAuditResponsesToUpdateLists(updateLists, result.results, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
 		}
 	}
-	workers := reviewWorkerCount(folderCount)
+	workers := reviewWorkerCount(maxReviewWorkers)
+	select {
+	case <-p.done:
+		if p.err != nil {
+			return nil
+		}
+		workers = reviewWorkerCount(p.count)
+	default:
+	}
 	if workers <= 1 {
-		for page := 0; page < folderCount && ctx.Err() == nil; page++ {
-			am.reviewPage(ctx, run, gvk, page, collect)
+		for page := 0; ctx.Err() == nil && p.reviewable(page); page++ {
+			am.reviewPage(ctx, run, p, page, collect)
 		}
 	} else {
 		// Each worker has a bounded output queue. Drain in spool order so
@@ -296,13 +276,13 @@ func (am *Manager) reviewObjects(ctx context.Context, gvk schema.GroupVersionKin
 			streams[worker] = out
 			wg.Go(func() {
 				defer close(out)
-				for page := worker; page < folderCount && ctx.Err() == nil; page += workers {
-					am.reviewPage(ctx, run, gvk, page, func(result reviewOutcome) { out <- result })
+				for page := worker; ctx.Err() == nil && p.reviewable(page); page += workers {
+					am.reviewPage(ctx, run, p, page, func(result reviewOutcome) { out <- result })
 					out <- reviewOutcome{pageDone: true}
 				}
 			})
 		}
-		for page := range folderCount {
+		for page := 0; p.available(page); page++ {
 			for result := range streams[page%workers] {
 				if result.pageDone {
 					break
