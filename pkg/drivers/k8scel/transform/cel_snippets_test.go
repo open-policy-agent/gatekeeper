@@ -547,6 +547,55 @@ func TestMatchNameGlob(t *testing.T) {
 	}
 }
 
+func TestMatchLiveParameters(t *testing.T) {
+	compiler, err := cel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exprs []cel.ExpressionAccessor
+	for _, condition := range [][]cel.ExpressionAccessor{MatchKindsCEL(), MatchNameGlobCEL(), MatchNamespacesGlobCEL(), MatchExcludedNamespacesGlobCEL()} {
+		exprs = append(exprs, condition...)
+	}
+	evaluator := compiler.CompileCondition(exprs, cel.OptionalVariableDeclarations{HasParams: true}, environment.StoredExpressions)
+	if errs := evaluator.CompilationErrors(); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	matcher := matchconditions.NewMatcher(evaluator, ptr.To(v1.Fail), "matchTest", "parameters", "live")
+	request := &admissionv1.AdmissionRequest{
+		Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"},
+		Object:    runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sample","namespace":"team-a"}}`)},
+		OldObject: runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"sample","namespace":"team-b"}}`)},
+	}
+	attrs, err := RequestToVersionedAttributes(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the compiled policy and change only the parameter, as the API server does.
+	for _, tc := range []struct {
+		parameter string
+		want      bool
+	}{
+		{`{}`, true},
+		{`{"spec":{}}`, true},
+		{`{"spec":{"match":{}}}`, true},
+		{`{"spec":{"match":{"kinds":[{"kinds":["Secret"]}]}}}`, false},
+		{`{"spec":{"match":{"kinds":[{"kinds":["Secret","ConfigMap"]}],"name":"sam*","namespaces":["dev*","team-a"]}}}`, true},
+		{`{"spec":{"match":{"namespaces":["other","team-b"],"excludedNamespaces":["team-a"]}}}`, true},
+		{`{"spec":{"match":{"namespaces":["team-*"],"excludedNamespaces":["team-b","*-a"]}}}`, false},
+		{`{"spec":{"match":{"namespaces":[]}}}`, false},
+		{`{"spec":{"match":{"namespaces":["a","b","c","d","e","f","g","h","team-*"]}}}`, true},
+		{`{"spec":{"match":{"namespaces":["a","b","c","d","e","f","g","h","team-c"]}}}`, false},
+	} {
+		param := &unstructured.Unstructured{}
+		if err := json.Unmarshal([]byte(tc.parameter), &param.Object); err != nil {
+			t.Fatal(err)
+		}
+		if err := shouldMatch(tc.want, false, matcher.Match(context.Background(), attrs, param, nil)); err != nil {
+			t.Errorf("%s: %v", tc.parameter, err)
+		}
+	}
+}
+
 func TestMatchNamespacesGlob(t *testing.T) {
 	tests := []struct {
 		name        string

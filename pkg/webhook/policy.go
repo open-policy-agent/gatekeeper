@@ -160,6 +160,7 @@ type validationHandler struct {
 	webhookHandler
 	opa                                     *constraintclient.Client
 	scope                                   atomic.Pointer[target.KindScope]
+	lastNamespace                           atomic.Pointer[namespaceOption]
 	mutationSystem                          *mutation.System
 	expansionSystem                         *expansion.System
 	admissionExporter                       admissionViolationExporter
@@ -901,6 +902,31 @@ func (h *validationHandler) expandRequest(req *admission.Request, review *target
 	return resultants, nil
 }
 
+// Both drivers read the namespace map without modifying it. Keep only the
+// last conversion so the cache stays bounded even on multi-tenant clusters.
+// Each request still reads the current Namespace before looking here.
+type namespaceOption struct {
+	name     string
+	uid      types.UID
+	version  string
+	typeMeta metav1.TypeMeta
+	opt      reviews.ReviewOpt
+}
+
+func (h *validationHandler) namespaceOpt(ns *corev1.Namespace) reviews.ReviewOpt {
+	if ns == nil || ns.UID == "" || ns.ResourceVersion == "" {
+		return util.NamespaceReviewOpt(ns, h.log)
+	}
+	if last := h.lastNamespace.Load(); last != nil && last.uid == ns.UID && last.version == ns.ResourceVersion && last.name == ns.Name && last.typeMeta == ns.TypeMeta {
+		return last.opt
+	}
+	opt := util.NamespaceReviewOpt(ns, h.log)
+	if opt != nil {
+		h.lastNamespace.Store(&namespaceOption{name: ns.Name, uid: ns.UID, version: ns.ResourceVersion, typeMeta: ns.TypeMeta, opt: opt})
+	}
+	return opt
+}
+
 func (h *validationHandler) review(ctx context.Context, review interface{}, namespace *corev1.Namespace, trace bool, dump bool) (*rtypes.Responses, error) {
 	// Build review options
 	opts := []reviews.ReviewOpt{
@@ -910,7 +936,7 @@ func (h *validationHandler) review(ctx context.Context, review interface{}, name
 	}
 
 	// Add namespace option if available for CEL namespaceObject and Rego input.review.namespaceObject support
-	if opt := util.NamespaceReviewOpt(namespace, h.log); opt != nil {
+	if opt := h.namespaceOpt(namespace); opt != nil {
 		opts = append(opts, opt)
 	}
 

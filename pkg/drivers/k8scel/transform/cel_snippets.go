@@ -12,73 +12,55 @@ import (
 
 const (
 	matchKinds = `
-	!has(params.spec) ? true: (
-		!has(params.spec.match) ? true: (
-			!has(params.spec.match.kinds) ? true : (
-				params.spec.match.kinds.exists(groupskinds,
-					(!has(groupskinds.kinds) || size(groupskinds.kinds) == 0 || "*" in groupskinds.kinds || request.kind.kind in groupskinds.kinds) &&
-					(!has(groupskinds.apiGroups) || size(groupskinds.apiGroups) == 0 || "*" in groupskinds.apiGroups || request.kind.group in groupskinds.apiGroups)
-				)
-			)
+	!params.?spec.?match.?kinds.hasValue() ||
+		params.spec.match.kinds.exists(groupskinds,
+			(!has(groupskinds.kinds) || size(groupskinds.kinds) == 0 || "*" in groupskinds.kinds || request.kind.kind in groupskinds.kinds) &&
+			(!has(groupskinds.apiGroups) || size(groupskinds.apiGroups) == 0 || "*" in groupskinds.apiGroups || request.kind.group in groupskinds.apiGroups)
 		)
-	)
 	`
 
 	matchNameGlob = `
-	!has(params.spec) ? true: (
-		!has(params.spec.match) ? true: (
-			!has(params.spec.match.name) ? true : (
-				[object, oldObject].exists(obj,
-					obj != null && (
-						(has(obj.metadata.generateName) && obj.metadata.generateName != "" && params.spec.match.name.endsWith("*") && string(obj.metadata.generateName).matches(r"^\Q" + string(params.spec.match.name).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$")) ||
-						(has(obj.metadata.name) && string(obj.metadata.name).matches(r"^\Q" + string(params.spec.match.name).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
-					)
-				)
+	!params.?spec.?match.?name.hasValue() ||
+		[object, oldObject].exists(obj,
+			obj != null && (
+				(has(obj.metadata.generateName) && obj.metadata.generateName != "" && params.spec.match.name.endsWith("*") && string(obj.metadata.generateName).matches(r"^\Q" + string(params.spec.match.name).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$")) ||
+				(has(obj.metadata.name) && string(obj.metadata.name).matches(r"^\Q" + string(params.spec.match.name).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 			)
 		)
-	)
 	`
 
-	// TODO: consider using the `namespaceObject` field provided by ValidatingAdmissionPolicy.
+	// Try literal membership before running a CEL comprehension. Limit this
+	// extra scan to short selectors so misses on long lists stay inexpensive.
 	matchNamespacesGlob = `
-	!has(params.spec) ? true: (
-		!has(params.spec.match) ? true: (
-			!has(params.spec.match.namespaces) ? true : (
-				[object, oldObject].exists(obj,
-					obj != null && (
-						// cluster-scoped objects always match
-						!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
-							params.spec.match.namespaces.exists(nsMatcher,
-								(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
-									string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
-							)
-						)
+	!params.?spec.?match.?namespaces.hasValue() ||
+		[object, oldObject].exists(obj,
+			obj != null && (
+				// cluster-scoped objects always match
+				!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
+					(size(params.spec.match.namespaces) <= 8 && string(obj.metadata.namespace) in params.spec.match.namespaces) ||
+					params.spec.match.namespaces.exists(nsMatcher,
+						(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
+							string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 					)
 				)
 			)
 		)
-	)
 	`
 
 	// TODO: consider using the `namespaceObject` field provided by ValidatingAdmissionPolicy.
 	matchExcludedNamespacesGlob = `
-	!has(params.spec) ? true: (
-		!has(params.spec.match) ? true: (
-			!has(params.spec.match.excludedNamespaces) ? true : (
-				[object, oldObject].exists(obj,
-					obj != null && (
-						// cluster-scoped objects always match
-						!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
-							!params.spec.match.excludedNamespaces.exists(nsMatcher,
-								(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
-									string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
-							)
-						)
+	!params.?spec.?match.?excludedNamespaces.hasValue() ||
+		[object, oldObject].exists(obj,
+			obj != null && (
+				// cluster-scoped objects always match
+				!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
+					!params.spec.match.excludedNamespaces.exists(nsMatcher,
+						(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
+							string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 					)
 				)
 			)
 		)
-	)
 	`
 
 	// Expression to exclude objects in globally excluded namespaces and namespace objects themselves if they're in the exclusion list from Config resource.
