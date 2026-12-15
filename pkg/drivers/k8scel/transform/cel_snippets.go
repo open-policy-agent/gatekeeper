@@ -49,7 +49,8 @@ const (
 						// cluster-scoped objects always match
 						!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
 							params.spec.match.namespaces.exists(nsMatcher,
-								(string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
+								(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
+									string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 							)
 						)
 					)
@@ -69,7 +70,8 @@ const (
 						// cluster-scoped objects always match
 						!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
 							!params.spec.match.excludedNamespaces.exists(nsMatcher,
-								(string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
+								(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
+									string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 							)
 						)
 					)
@@ -86,13 +88,15 @@ const (
 			// For namespace objects, check if the namespace name itself is in the exclusion list
 			(has(obj.kind) && obj.kind == "Namespace" && has(obj.metadata.name)) ? (
 				![%s].exists(nsMatcher,
-					(string(obj.metadata.name).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
+					(!string(nsMatcher).contains("*") ? string(obj.metadata.name) == string(nsMatcher) :
+						string(obj.metadata.name).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 				)
 			) : (
 				// cluster-scoped objects (non-namespace) always match
 				!has(obj.metadata.namespace) || obj.metadata.namespace == "" ? true : (
 					![%s].exists(nsMatcher,
-						(string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
+						(!string(nsMatcher).contains("*") ? string(obj.metadata.namespace) == string(nsMatcher) :
+							string(obj.metadata.namespace).matches(r"^\Q" + string(nsMatcher).replace(r"\E", r"\E\\E\Q").replace("*", r"\E.*\Q") + r"\E$"))
 					)
 				)
 			)

@@ -2,7 +2,9 @@ package webhook
 
 import (
 	"context"
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/open-policy-agent/cert-controller/pkg/rotator"
@@ -269,4 +271,116 @@ func TestMutationCandidatesUseObjectKind(t *testing.T) {
 	require.NotEmpty(t, h.Handle(ctx, req).Patches)
 	require.NoError(t, sys.Remove(m.ID()))
 	require.Empty(t, h.Handle(ctx, req).Patches)
+}
+
+func metadataWebhook(tb testing.TB, locations ...string) *mutationHandler {
+	tb.Helper()
+	sys := mutation.NewSystem(mutation.SystemOpts{})
+	for i, location := range locations {
+		m, err := mutators.MutatorForAssignMetadata(&mutationsunversioned.AssignMetadata{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("add-%d", i)},
+			Spec: mutationsunversioned.AssignMetadataSpec{
+				Location:   location,
+				Parameters: mutationsunversioned.MetadataParameters{Assign: makeValue("bar")},
+			},
+		})
+		require.NoError(tb, err)
+		require.NoError(tb, sys.Upsert(m))
+	}
+	return &mutationHandler{
+		webhookHandler: webhookHandler{client: &nsGetter{}, processExcluder: process.New()},
+		mutationSystem: sys,
+	}
+}
+
+func metadataRequest(raw string) admission.Request {
+	return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Pod"},
+		Object:    runtime.RawExtension{Raw: []byte(raw)},
+		Namespace: "ns1", Operation: admissionv1.Create,
+	}}
+}
+
+func BenchmarkMutationMetadata(b *testing.B) {
+	h := metadataWebhook(b, "metadata.labels.foo")
+	const container = `{"name":"app","image":"example.com/app","resources":{"requests":{"cpu":"10m","memory":"16Mi"}},"securityContext":{"privileged":false}}`
+	for _, size := range []int{1, 32} {
+		b.Run(fmt.Sprintf("containers-%d", size), func(b *testing.B) {
+			req := metadataRequest(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"test","namespace":"ns1","labels":{"app":"test"}},"spec":{"containers":[` + strings.Repeat(container+",", size-1) + container + `]}}`)
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				resp := h.Handle(ctx, req)
+				if !resp.Allowed || len(resp.Patches) != 1 || resp.Patches[0].Path != "/metadata/labels/foo" {
+					b.Fatal(resp)
+				}
+			}
+		})
+	}
+}
+
+func TestMetadataPatchParity(t *testing.T) {
+	h := metadataWebhook(t, "metadata.labels.foo", "metadata.labels.other", `metadata.annotations."example.com/a~b"`)
+	for _, tc := range []struct {
+		name   string
+		before string
+		after  string
+	}{
+		{"no metadata", `{}`, `{"metadata":{"labels":{"foo":"bar","other":"bar"},"annotations":{"example.com/a~b":"bar"}}}`},
+		{"absent parents", `{"metadata":{"name":"demo"}}`, `{"metadata":{"name":"demo","labels":{"foo":"bar","other":"bar"},"annotations":{"example.com/a~b":"bar"}}}`},
+		{"existing parents", `{"metadata":{"namespace":"ns1","labels":{"foo":"mine"},"annotations":{"keep":"value"}}}`, `{"metadata":{"namespace":"ns1","labels":{"foo":"mine","other":"bar"},"annotations":{"keep":"value","example.com/a~b":"bar"}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := func(s string) string {
+				if s == "{}" {
+					return `{"apiVersion":"v1","kind":"Pod"}`
+				}
+				return `{"apiVersion":"v1","kind":"Pod",` + s[1:]
+			}
+			req := metadataRequest(pod(tc.before))
+			resp := h.Handle(t.Context(), req)
+			want := admission.PatchResponseFromRaw(req.Object.Raw, []byte(pod(tc.after)))
+			require.True(t, resp.Allowed)
+			require.Equal(t, want.PatchType, resp.PatchType)
+			require.ElementsMatch(t, want.Patches, resp.Patches)
+			again := h.Handle(t.Context(), metadataRequest(pod(tc.after)))
+			require.True(t, again.Allowed)
+			require.Empty(t, again.Patches)
+		})
+	}
+	require.False(t, h.Handle(t.Context(), metadataRequest(`{"kind":"Pod","apiVersion":"v1","metadata":{"labels":"not a map"}}`)).Allowed)
+}
+
+func TestMetadataPatchConvergence(t *testing.T) {
+	h := metadataWebhook(t, "metadata.labels.foo")
+	// This rule sorts before the one that enables it.
+	m, err := mutators.MutatorForAssignMetadata(&mutationsunversioned.AssignMetadata{
+		ObjectMeta: metav1.ObjectMeta{Name: "a-first"},
+		Spec: mutationsunversioned.AssignMetadataSpec{
+			Match:      match.Match{LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}},
+			Location:   "metadata.annotations.extra",
+			Parameters: mutationsunversioned.MetadataParameters{Assign: makeValue("seen")},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, h.mutationSystem.Upsert(m))
+	req := metadataRequest(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo"}}`)
+	check := func(want string) {
+		t.Helper()
+		resp := h.Handle(t.Context(), req)
+		require.True(t, resp.Allowed)
+		require.ElementsMatch(t, admission.PatchResponseFromRaw(req.Object.Raw, []byte(want)).Patches, resp.Patches)
+	}
+	check(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","labels":{"foo":"bar"},"annotations":{"extra":"seen"}}}`)
+	a, err := mutators.MutatorForAssign(&mutationsunversioned.Assign{
+		ObjectMeta: metav1.ObjectMeta{Name: "spec"},
+		Spec: mutationsunversioned.AssignSpec{
+			ApplyTo:    []match.MutationApplyTo{{ApplyTo: match.ApplyTo{Groups: []string{""}, Versions: []string{"v1"}, Kinds: []string{"Pod"}}}},
+			Location:   "spec.value",
+			Parameters: mutationsunversioned.Parameters{Assign: makeValue("set")},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, h.mutationSystem.Upsert(a))
+	check(`{"apiVersion":"v1","kind":"Pod","metadata":{"name":"demo","labels":{"foo":"bar"},"annotations":{"extra":"seen"}},"spec":{"value":"set"}}`)
 }

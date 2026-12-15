@@ -1243,3 +1243,35 @@ func TestObjectBinding(t *testing.T) {
 		})
 	}
 }
+
+func BenchmarkNamespaceCondition(b *testing.B) {
+	compiler, err := cel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
+	if err != nil {
+		b.Fatal(err)
+	}
+	filter := compiler.CompileCondition(MatchNamespacesGlobCEL(), cel.OptionalVariableDeclarations{HasParams: true}, environment.StoredExpressions)
+	if errs := filter.CompilationErrors(); len(errs) != 0 {
+		b.Fatal(errs)
+	}
+	matcher := matchconditions.NewMatcher(filter, ptr.To(v1.Fail), "test", "namespace", "policy")
+	attr, err := RequestToVersionedAttributes(&admissionv1.AdmissionRequest{
+		Kind:      metav1.GroupVersionKind{Version: "v1", Kind: "Pod"},
+		Namespace: "example", Operation: admissionv1.Create,
+		Object: runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"Pod","metadata":{"namespace":"example","name":"test"}}`)},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, pattern := range []string{"example", "exam*"} {
+		b.Run(pattern, func(b *testing.B) {
+			constraint := UnstructuredWithValue([]any{pattern}, "spec", "match", "namespaces")
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				if result := matcher.Match(ctx, attr, constraint, nil); !result.Matches || result.Error != nil {
+					b.Fatal(result)
+				}
+			}
+		})
+	}
+}

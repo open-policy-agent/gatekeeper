@@ -28,6 +28,8 @@ import (
 	mutationtypes "github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/operations"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
+	"gomodules.xyz/jsonpatch/v2"
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -196,11 +198,12 @@ func (h *mutationHandler) mutateRequest(ctx context.Context, req *admission.Requ
 	// It is possible for the namespace to not be populated on an object.
 	// Assign the namespace from the request object (which will have the appropriate
 	// value), then restore the original value at the end to avoid sending a namespace patch.
+	_, hadMetadata := obj.Object["metadata"].(map[string]any)
 	oldNS := obj.GetNamespace()
 	obj.SetNamespace(req.Namespace)
 
 	mutable.Namespace = ns
-	mutated, err := h.mutationSystem.Mutate(ctx, mutable)
+	mutated, before, err := h.mutationSystem.MutateWithMetadata(ctx, mutable)
 	if err != nil {
 		h.log.Error(err, "failed to mutate object", "object", string(req.Object.Raw))
 		return admission.Errored(int32(http.StatusInternalServerError), err)
@@ -211,12 +214,46 @@ func (h *mutationHandler) mutateRequest(ctx context.Context, req *admission.Requ
 
 	mutable.Object.SetNamespace(oldNS)
 
+	if before != nil && hadMetadata {
+		if metadata, ok := mutable.Object.Object["metadata"].(map[string]any); ok {
+			return metadataPatch(metadata, before)
+		}
+	}
+
 	newJSON, err := mutable.Object.MarshalJSON()
 	if err != nil {
 		h.log.Error(err, "failed to marshal mutated object", "object", obj)
 		return admission.Errored(int32(http.StatusInternalServerError), err)
 	}
 	resp := admission.PatchResponseFromRaw(req.Object.Raw, newJSON)
+	return resp
+}
+
+var escapePointerToken = strings.NewReplacer("~", "~0", "/", "~1")
+
+// Create an absent parent once with all its children. For existing maps
+// patch individual keys so unrelated labels and annotations stay intact.
+func metadataPatch(metadata map[string]any, before *mutation.MetadataSnapshot) admission.Response {
+	patchType := admissionv1.PatchTypeJSONPatch
+	resp := admission.Response{AdmissionResponse: admissionv1.AdmissionResponse{Allowed: true, PatchType: &patchType}}
+	add := func(field string, old map[string]any) {
+		current, _ := metadata[field].(map[string]any)
+		if len(current) == len(old) {
+			return
+		}
+		path := "/metadata/" + field
+		if old == nil {
+			resp.Patches = append(resp.Patches, jsonpatch.NewOperation("add", path, current))
+			return
+		}
+		for key, value := range current {
+			if _, exists := old[key]; !exists {
+				resp.Patches = append(resp.Patches, jsonpatch.NewOperation("add", path+"/"+escapePointerToken.Replace(key), value))
+			}
+		}
+	}
+	add("labels", before.Labels)
+	add("annotations", before.Annotations)
 	return resp
 }
 
