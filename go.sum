@@ -173,8 +173,8 @@ github.com/jmespath/go-jmespath/internal/testify v1.5.1 h1:shLQSRRSCCPj3f2gpwzGw
 github.com/jmespath/go-jmespath/internal/testify v1.5.1/go.mod h1:L3OGu8Wl2/fWfCI6z80xFu9LTZmf1ZRjMHUOPmWr69U=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
-github.com/klauspost/compress v1.20.4 h1:dD0v/bvxtjCBqQu6sx1TNWkalEY5lNTIe+HY9w8TeNI=
-github.com/klauspost/compress v1.20.4/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
+github.com/klauspost/compress v1.20.5 h1:rJj5VjH4xQxbnLphg6eqUcDxRFCw1jpMdDY9qXlrwSs=
+github.com/klauspost/compress v1.20.5/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
 github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
 github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
@@ -213,8 +213,8 @@ github.com/open-policy-agent/cert-controller v0.16.1-0.20261117234107-32045c478d
 github.com/open-policy-agent/cert-controller v0.16.1-0.20261117234107-32045c478dc2/go.mod h1:36JQP1NkytcSbw8OBJ33xeZYkh8JrDiM5rcS/jKzD5A=
 github.com/open-policy-agent/frameworks/constraint v0.0.0-20261207015924-d5552c6adcde h1:DSbn4pQVRgyzySLkSw5MWH/7aqg5wpubBTnH2kzRQ0I=
 github.com/open-policy-agent/frameworks/constraint v0.0.0-20261207015924-d5552c6adcde/go.mod h1:5osHJNAeIjK34RW8FGJZm7PFwIuxCK1laA+t4POPNj8=
-github.com/open-policy-agent/opa v1.23.0 h1:tLgjdI44+3PXRBSIuEv7ZUDuOp91tfC0jhvAbAvj0b8=
-github.com/open-policy-agent/opa v1.23.0/go.mod h1:rW/8rICONu/Pwr5OK44PVpRvnOoU4majpfSFYB0v1wA=
+github.com/open-policy-agent/opa v1.23.2 h1:hvCPmbcpWyAt7+Np+UR6gskHx4oVF3D2ldf9ibTPR/w=
+github.com/open-policy-agent/opa v1.23.2/go.mod h1:lADRORxyzBBUzp1zdt0osf2YT8JUlwzYJY5UZrOUOsQ=
 github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8Oi/yOhh5U=
 github.com/opencontainers/go-digest v1.0.0/go.mod h1:0JzlMkj0TRzQZfJkVvzbP0HBR3IKzErnv2BNG4W4MAM=
 github.com/opencontainers/image-spec v1.1.1 h1:y0fUlFfIZhPF1W537XOLg0/fcx6zcHCJwooC2xJA040=
