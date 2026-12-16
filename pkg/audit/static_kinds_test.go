@@ -47,15 +47,15 @@ var widgetGVK = schema.GroupVersionKind{Group: "audit.example.com", Version: "v1
 // under test. Bytes are those actually read from the response bodies.
 type apiCalls struct {
 	http.RoundTripper
-	pages, probes, watches, bytes atomic.Int64
-	openWatches                   atomic.Int64
-	fail                          atomic.Pointer[func(*http.Request) bool]
+	pages, probes, watches, bytes, identity atomic.Int64
+	openWatches                             atomic.Int64
+	fail                                    atomic.Pointer[func(*http.Request) bool]
 }
 
-type apiCallTotals struct{ pages, probes, watches, bytes int64 }
+type apiCallTotals struct{ pages, probes, watches, bytes, identity int64 }
 
 func (c *apiCalls) take() apiCallTotals {
-	return apiCallTotals{c.pages.Swap(0), c.probes.Swap(0), c.watches.Swap(0), c.bytes.Swap(0)}
+	return apiCallTotals{c.pages.Swap(0), c.probes.Swap(0), c.watches.Swap(0), c.bytes.Swap(0), c.identity.Swap(0)}
 }
 
 type countedBody struct {
@@ -79,6 +79,12 @@ func (c *apiCalls) RoundTrip(req *http.Request) (*http.Response, error) {
 	collection := req.Method == http.MethodGet &&
 		(strings.HasSuffix(req.URL.Path, "/configmaps") || strings.HasSuffix(req.URL.Path, "/widgets"))
 	if !collection {
+		if req.Method == http.MethodGet && (strings.Contains(req.URL.Path, "/apiservices/") ||
+			strings.Contains(req.URL.Path, "/customresourcedefinitions/") ||
+			strings.HasSuffix(req.URL.Path, "/namespaces/kube-system/leases") ||
+			strings.HasSuffix(req.URL.Path, "/namespaces/kube-system/pods")) {
+			c.identity.Add(1)
+		}
 		return c.RoundTripper.RoundTrip(req)
 	}
 	if fail := c.fail.Load(); fail != nil && (*fail)(req) {
@@ -123,7 +129,7 @@ type staticKindsFixture struct {
 	ctx        context.Context
 }
 
-func newStaticKindsFixture(t *testing.T, objects, payload int) *staticKindsFixture {
+func newStaticKindsFixture(t *testing.T, objects, payload, widgetPayload int) *staticKindsFixture {
 	t.Helper()
 	restore := setAuditGlobalsForReviewTest(t)
 	oldMatch, oldChunk, oldCache, oldTrigger := *auditMatchKindOnly, *auditChunkSize, *auditFromCache, *enableAuditTrigger
@@ -160,6 +166,7 @@ func newStaticKindsFixture(t *testing.T, objects, payload int) *staticKindsFixtu
 	require.NotEmpty(t, host)
 	server := serverPod(host)
 	require.NoError(t, apiClient.Create(ctx, server))
+	server.Status.PodIP = "127.0.0.1"
 	server.Status.ContainerStatuses = serverStatus()
 	require.NoError(t, apiClient.Status().Update(ctx, server))
 
@@ -194,7 +201,15 @@ violation[{"msg":"mode"}] { input.review.object.spec.mode == "bad" }`}
 	require.NoError(t, err)
 
 	require.NoError(t, apiClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: staticTenant}}))
-	require.Eventually(t, func() bool { return apiClient.Create(ctx, staticWidget("widget-0", staticTenant)) == nil },
+	padding := strings.Repeat("x", widgetPayload)
+	widget := func(name string) *unstructured.Unstructured {
+		u := staticWidget(name, staticTenant)
+		if padding != "" {
+			u.SetAnnotations(map[string]string{"padding": padding})
+		}
+		return u
+	}
+	require.Eventually(t, func() bool { return apiClient.Create(ctx, widget("widget-0")) == nil },
 		10*time.Second, 50*time.Millisecond, "widget CRD did not become available")
 	data := strings.Repeat("x", payload)
 	var wg sync.WaitGroup
@@ -209,7 +224,7 @@ violation[{"msg":"mode"}] { input.review.object.spec.mode == "bad" }`}
 				if i == 0 {
 					continue
 				}
-				if err := apiClient.Create(ctx, staticWidget(fmt.Sprintf("widget-%d", i), staticTenant)); err != nil {
+				if err := apiClient.Create(ctx, widget(fmt.Sprintf("widget-%d", i))); err != nil {
 					failed.Store(&err)
 				}
 			}
@@ -321,7 +336,7 @@ func TestAuditStaticKindLoad(t *testing.T) {
 		t.Skip("set AUDIT_LOAD_OBJECTS to measure")
 	}
 	churn, _ := strconv.Atoi(os.Getenv("AUDIT_LOAD_CHURN"))
-	f := newStaticKindsFixture(t, objects, 2048)
+	f := newStaticKindsFixture(t, objects, 2048, 0)
 	am, err := New(f.mgr, f.deps)
 	require.NoError(t, err)
 	for round := range 9 {
@@ -336,8 +351,8 @@ func TestAuditStaticKindLoad(t *testing.T) {
 		require.NoError(t, am.audit(f.ctx))
 		calls := f.calls.take()
 		require.Zero(t, f.totalViolations(t))
-		t.Logf("audit=%d objects=%d churn=%d seconds=%.2f list_pages=%d list_probes=%d watches=%d response_mib=%.2f audit_cpu_s=%.2f control_plane_cpu_s=%.2f",
-			round+1, objects, churn, time.Since(start).Seconds(), calls.pages, calls.probes, calls.watches,
+		t.Logf("audit=%d objects=%d churn=%d seconds=%.2f list_pages=%d list_probes=%d watches=%d identity_reads=%d response_mib=%.2f audit_cpu_s=%.2f control_plane_cpu_s=%.2f",
+			round+1, objects, churn, time.Since(start).Seconds(), calls.pages, calls.probes, calls.watches, calls.identity,
 			float64(calls.bytes)/(1<<20), procCPU(false)-own, procCPU(true)-server)
 	}
 }
@@ -345,7 +360,7 @@ func TestAuditStaticKindLoad(t *testing.T) {
 func serverPod(host string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver-" + host, Namespace: metav1.NamespaceSystem, Labels: map[string]string{"component": testAPIServerName}},
-		Spec:       corev1.PodSpec{NodeName: host, Containers: []corev1.Container{{Name: testAPIServerName, Image: "test"}}},
+		Spec:       corev1.PodSpec{NodeName: host, Containers: []corev1.Container{{Name: testAPIServerName, Image: "test", Command: []string{testAPIServerName}}}},
 	}
 }
 

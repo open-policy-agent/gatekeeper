@@ -3,7 +3,9 @@ package audit
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
@@ -37,7 +39,7 @@ import (
 // kinds takes four LIST pages. A kind proven unchanged takes none.
 func TestUnchangedKindsSkipLists(t *testing.T) {
 	const objects = 600
-	f := newStaticKindsFixture(t, objects, 16)
+	f := newStaticKindsFixture(t, objects, 8<<10, 8<<10)
 	am, err := New(f.mgr, f.deps)
 	require.NoError(t, err)
 	configMaps := corev1.SchemeGroupVersion.WithKind("ConfigMap")
@@ -86,6 +88,12 @@ func TestUnchangedKindsSkipLists(t *testing.T) {
 	// A load balancer may route a new connection to a different server
 	// before it advertises its identity lease. Force a new connection.
 	utilnet.CloseIdleConnectionsFor(f.calls.RoundTripper)
+	// Simulate the old connection already having been collected. The
+	// first full LIST reconnects, the second establishes serving identity.
+	for _, kind := range am.passes.kinds {
+		kind.connection = (&listConnection{}).identity()
+	}
+	scan(4, 0, 0)
 	scan(4, 0, 0)
 	scan(0, 2, 0)
 
@@ -114,6 +122,16 @@ func TestUnchangedKindsSkipLists(t *testing.T) {
 	f.calls.fail.Store(&deny)
 	scan(4, 0, 0)
 	f.calls.fail.Store(nil)
+	// With a single lister the denial prevents later kinds from
+	// recording their serving identity until the next ordinary LIST.
+	ready := 0
+	for _, kind := range am.passes.kinds {
+		if kind.serving != "" {
+			ready++
+		}
+	}
+	require.Positive(t, ready)
+	scan(int64(2*(2-ready)), ready, 0)
 	scan(0, 2, 0)
 
 	// A version the server no longer retains only affects its own kind.
@@ -154,9 +172,9 @@ func TestUnchangedKindsSkipLists(t *testing.T) {
 
 	// A new schema default changes what the API server returns for stored
 	// objects without changing any of them.
-	before := servingIdentity(f.ctx, am.client, widgetGVK)
+	before := localAPIIdentity(f.ctx, am.client, widgetGVK)
 	require.NotEmpty(t, before)
-	require.NotEqual(t, before, servingIdentity(f.ctx, am.client, configMaps))
+	require.NotEqual(t, before, localAPIIdentity(f.ctx, am.client, configMaps))
 	scan(4, 0, 1)
 	scan(2, 1, 1)
 	crd := &apiextensionsv1.CustomResourceDefinition{}
@@ -190,7 +208,7 @@ func TestUnchangedKindsSkipLists(t *testing.T) {
 		mode, _, _ := unstructured.NestedString(widget.Object, "spec", "mode")
 		return mode == "bad"
 	}, 10*time.Second, 50*time.Millisecond, "schema default did not take effect")
-	require.Empty(t, servingIdentity(f.ctx, am.client, widgetGVK))
+	require.Empty(t, localAPIIdentity(f.ctx, am.client, widgetGVK))
 	scan(4, 0, 1+objects)
 }
 
@@ -213,6 +231,7 @@ func TestUnchangedSince(t *testing.T) {
 		watchErr error
 		version  string
 		unproven bool
+		cancel   bool
 	}{
 		{name: "same version needs no watch", current: "7", since: "7", watchErr: errors.New("unused"), version: "7"},
 		{name: "older read", current: "6", since: "7"},
@@ -220,6 +239,7 @@ func TestUnchangedSince(t *testing.T) {
 		{name: "bookmark at the read", current: "9", since: "7", events: []watch.Event{bookmark("9")}, version: "9"},
 		{name: "bookmark past the read", current: "9", since: "7", events: []watch.Event{bookmark("8"), bookmark("12")}, version: "12"},
 		{name: "stale bookmark", current: "9", since: "7", events: []watch.Event{bookmark("8")}, unproven: true},
+		{name: "audit budget expired", current: "9", since: "7", cancel: true},
 		{name: "silence", current: "9", since: "7", unproven: true},
 		{name: "added", current: "9", since: "7", events: []watch.Event{change(watch.Added), bookmark("9")}},
 		{name: "modified", current: "9", since: "7", events: []watch.Event{change(watch.Modified), bookmark("9")}},
@@ -230,6 +250,8 @@ func TestUnchangedSince(t *testing.T) {
 		{name: "watch denied", current: "9", since: "7", watchErr: apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "", nil), unproven: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			run := &reviewRun{probes: fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
 				List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 					options := client.ListOptions{}
@@ -252,11 +274,16 @@ func TestUnchangedSince(t *testing.T) {
 					for _, event := range tc.events {
 						events.Action(event.Type, event.Object)
 					}
+					if tc.cancel {
+						cancel()
+					}
 					events.Stop()
 					return events, nil
 				},
 			}).Build()}
-			version, ok := run.unchangedSince(t.Context(), gvk, tc.since)
+			pages := &kindPages{gvk: gvk}
+			version, ok := run.unchangedSince(ctx, pages, tc.since)
+			require.Equal(t, tc.name == "added" || tc.name == "modified" || tc.name == "deleted", pages.changed)
 			require.Equal(t, tc.version != "", ok)
 			require.Equal(t, tc.version, version)
 			require.Equal(t, tc.unproven, run.unproven.Load())
@@ -284,6 +311,10 @@ func TestServingIdentityRequiresKnownStorage(t *testing.T) {
 	}
 	server := serverPod("a")
 	server.UID = "pod"
+	server.Status.PodIP = "192.0.2.1"
+	peer := func() *x509.Certificate {
+		return &x509.Certificate{IPAddresses: []net.IP{net.ParseIP(server.Status.PodIP)}}
+	}
 	server.Status.ContainerStatuses = serverStatus()
 	local := object("apiregistration.k8s.io/v1", "APIService", "", "v1.metrics.example.com", map[string]any{"group": gvk.Group})
 	local.SetUID("svc")
@@ -328,7 +359,20 @@ func TestServingIdentityRequiresKnownStorage(t *testing.T) {
 					return c.List(ctx, list, opts...)
 				},
 			}).Build()
-			require.Equal(t, tc.want, servingIdentity(t.Context(), c, gvk))
+			run := &reviewRun{probes: c}
+			require.Equal(t, tc.want, run.servingIdentity(t.Context(), gvk, peer))
+			first := lists
+			require.Equal(t, tc.want, run.servingIdentity(t.Context(), gvk, peer))
+			switch {
+			case tc.want != "":
+				require.Positive(t, first)
+				require.Equal(t, 2*first, lists, "successful identity must be checked again")
+			case first > 0:
+				require.True(t, run.unproven.Load())
+				require.Equal(t, first, lists, "control-plane failure applies to the whole scan")
+			default:
+				require.False(t, run.unproven.Load(), "ineligible resource must not suppress other kinds")
+			}
 			if tc.want == "" && tc.name != "no server identity" && tc.name != "anonymous server" {
 				require.Zero(t, lists, "ineligible kinds should not list Pods or Leases")
 			}
@@ -372,7 +416,8 @@ func TestBookmarkBudgetSharedByKinds(t *testing.T) {
 			return nil
 		},
 	}).Build()
-	require.False(t, (&Manager{}).kindUnchanged(t.Context(), run, &kindPages{gvk: gvk}))
+	am := newReviewObjectsTestManager(t, "tenant")
+	require.False(t, am.kindUnchanged(t.Context(), run, &kindPages{gvk: gvk}))
 }
 
 func TestPrefetchedPassUsesNamespaceAtReview(t *testing.T) {
@@ -392,6 +437,9 @@ func TestPrefetchedPassUsesNamespaceAtReview(t *testing.T) {
 
 func TestMixedAPIServerVersionsDisableReuse(t *testing.T) {
 	a, b := serverPod("a"), serverPod("b")
+	a.Status.PodIP = "192.0.2.1"
+	b.Status.PodIP = "192.0.2.2"
+	peer := &x509.Certificate{IPAddresses: []net.IP{net.ParseIP(a.Status.PodIP)}}
 	a.Status.ContainerStatuses = serverStatus()
 	b.Status.ContainerStatuses = serverStatus()
 	lease := func(name string) *coordinationv1.Lease {
@@ -402,14 +450,19 @@ func TestMixedAPIServerVersionsDisableReuse(t *testing.T) {
 	}
 	id := func(objects ...client.Object) string {
 		am := &Manager{client: fake.NewClientBuilder().WithObjects(objects...).Build()}
-		return apiServers(t.Context(), am.client)
+		return apiServers(t.Context(), am.client, peer)
 	}
 	require.NotEmpty(t, id(lease("a"), lease("b"), a, b))
+	peer.IPAddresses = append(peer.IPAddresses, net.ParseIP(b.Status.PodIP))
+	require.Empty(t, id(lease("a"), lease("b"), a, b), "shared certificate")
+	peer.IPAddresses = []net.IP{net.ParseIP("192.0.2.3")}
+	require.Empty(t, id(lease("a"), lease("b"), a, b), "unknown peer")
+	peer.IPAddresses = []net.IP{net.ParseIP(a.Status.PodIP)}
 	require.Empty(t, id(lease("a"), a, b))
 	require.Empty(t, id(lease("a"), lease("b"), a))
 	b.Spec.Containers[0].Args = []string{"--feature-gates=Example=true"}
 	require.Empty(t, id(lease("a"), lease("b"), a, b))
-	a.Spec.Containers[0].Command = []string{testAPIServerName, "--feature-gates=Example=true"}
+	a.Spec.Containers[0].Command = []string{"/usr/local/bin/kube-apiserver", "--feature-gates=Example=true"}
 	require.NotEmpty(t, id(lease("a"), lease("b"), a, b))
 	b.Status.ContainerStatuses[0].ImageID = "other-build"
 	require.Empty(t, id(lease("a"), lease("b"), a, b))
@@ -442,4 +495,57 @@ func TestBookmarkCooldown(t *testing.T) {
 		require.NoError(t, am.finishReviewRun(run, true))
 	}
 	require.Zero(t, am.passes.bookmarkCooldown)
+}
+
+func TestAPIServerUnverifiableSettingsDisableReuse(t *testing.T) {
+	for _, command := range [][]string{nil, {"/bin/sh", "-c", "kube-apiserver --feature-gates=Example=true"}, {"wrapper", testAPIServerName}} {
+		pod := serverPod("a")
+		pod.Spec.Containers[0].Command = command
+		_, ok := representationFlags(pod)
+		require.False(t, ok, command)
+	}
+	for _, arg := range []string{
+		"--feature-gates=$(FEATURES)", "$(EXTRA_FLAG)", "--runtime-config", "--emulated-version",
+		"--etcd-servers-overrides=/pods#https://example.com:2379",
+		"--encryption-provider-config=/etc/kubernetes/config", "--encryption-provider-config-automatic-reload=true",
+	} {
+		pod := serverPod("a")
+		pod.Spec.Containers[0].Args = []string{arg}
+		_, ok := representationFlags(pod)
+		require.False(t, ok, arg)
+	}
+}
+
+func TestKindChangeCooldown(t *testing.T) {
+	gvk := corev1.SchemeGroupVersion.WithKind("Pod")
+	var previous *passCache
+	finish := func(changed bool) int {
+		next := &passCache{kinds: map[schema.GroupVersionKind]*kindPass{gvk: {objects: minKindPassObjects}}}
+		next.finish(&kindPages{gvk: gvk, objects: minKindPassObjects, listBytes: targetListBytes, version: "42", changed: changed}, previous, true)
+		previous = next
+		return next.kinds[gvk].cooldown
+	}
+	require.Zero(t, finish(true))
+	require.Zero(t, finish(false))
+	require.Zero(t, finish(true))
+	require.Equal(t, 5, finish(true))
+	for remaining := 5; remaining > 0; remaining-- {
+		run := &reviewRun{previous: previous, probes: fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				t.Fatal("queried the API server during cooldown")
+				return nil
+			},
+		}).Build()}
+		am := newReviewObjectsTestManager(t, "tenant")
+		require.False(t, am.kindUnchanged(t.Context(), run, &kindPages{gvk: gvk}))
+		require.Zero(t, run.bookmarkDeadline)
+		require.Equal(t, remaining-1, finish(false))
+	}
+}
+
+func TestSmallListDoesNotTriggerKindProbes(t *testing.T) {
+	gvk := corev1.SchemeGroupVersion.WithKind("ConfigMap")
+	next := &passCache{kinds: map[schema.GroupVersionKind]*kindPass{gvk: {objects: minKindPassObjects}}}
+	next.finish(&kindPages{gvk: gvk, objects: minKindPassObjects, listBytes: targetListBytes - 1, version: "42"}, nil, true)
+	require.Empty(t, next.kinds)
 }

@@ -65,7 +65,9 @@ type kindPages struct {
 	// Set by the lister and read once it is done. A kept kind has no
 	// batches. Otherwise the rest describes the LIST that was spooled.
 	kept       *kindPass
+	changed    bool
 	objects    int
+	listBytes  int64
 	version    string
 	serving    string
 	connection listConnection
@@ -183,6 +185,10 @@ func (am *Manager) listKind(ctx context.Context, run *reviewRun, p *kindPages, m
 				opts = &client.ListOptions{Limit: limit}
 				continue
 			}
+		}
+		// Only count the retained snapshot, not a discarded sample.
+		if adaptive && run != nil && run.next != nil {
+			p.listBytes += int64(page.rawSize())
 		}
 		// Pages of one snapshot share its resourceVersion.
 		if opts.Continue == "" {
