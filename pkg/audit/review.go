@@ -8,6 +8,8 @@ import (
 	"path"
 	"runtime"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client/reviews"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/expansion"
@@ -18,6 +20,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type namespaceReview struct {
@@ -46,6 +49,13 @@ type reviewRun struct {
 	namespaces     map[string]*namespaceEntry
 	revision       uint64
 	previous, next *passCache
+
+	// Shared by the listers that check kinds for changes.
+	probes           client.WithWatch
+	bookmarkOnce     sync.Once
+	bookmarkDeadline time.Time
+	unproven         atomic.Bool
+	silent           atomic.Bool
 }
 
 // Serialize loads of the same namespace without blocking workers reviewing
@@ -61,7 +71,7 @@ func (am *Manager) newReviewRun() *reviewRun {
 		rev, cacheable := am.opa.CacheablePolicyRevision()
 		r.revision = rev
 		if cacheable && !*logStatsAudit {
-			r.next = &passCache{revision: rev, passes: make(map[passKey]passEntry)}
+			r.next = &passCache{revision: rev, passes: make(map[passKey]passEntry), kinds: make(map[schema.GroupVersionKind]*kindPass)}
 			if am.passes != nil && am.passes.revision == rev {
 				r.previous = am.passes
 			}
@@ -84,6 +94,11 @@ func (am *Manager) finishReviewRun(run *reviewRun, keepPasses bool) error {
 		return err
 	}
 	if next := run.next; keepPasses && next != nil {
+		if run.silent.Load() {
+			next.bookmarkCooldown = 5
+		} else if run.previous != nil && run.previous.bookmarkCooldown > 0 {
+			next.bookmarkCooldown = run.previous.bookmarkCooldown - 1
+		}
 		am.passes = next
 		am.log.V(logging.DebugLevel).Info("Incremental audit complete", "reused", next.hits, "cached", len(next.passes))
 	}

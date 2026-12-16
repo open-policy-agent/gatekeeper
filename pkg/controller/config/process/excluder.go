@@ -25,6 +25,7 @@ const (
 type Excluder struct {
 	mux                sync.RWMutex
 	excludedNamespaces map[Process]map[wildcard.Wildcard]bool
+	generation         uint64
 }
 
 var allProcesses = []Process{
@@ -51,6 +52,7 @@ func New() *Excluder {
 func (s *Excluder) Add(entry []configv1alpha1.MatchEntry) {
 	s.mux.Lock()
 	defer s.mux.Unlock()
+	s.generation++
 
 	for _, matchEntry := range entry {
 		for _, ns := range matchEntry.ExcludedNamespaces {
@@ -77,7 +79,16 @@ func (s *Excluder) Add(entry []configv1alpha1.MatchEntry) {
 func (s *Excluder) Replace(new *Excluder) { // nolint:revive
 	s.mux.Lock()
 	defer s.mux.Unlock()
+	s.generation++
 	s.excludedNamespaces = new.excludedNamespaces
+}
+
+// Generation increases whenever the exclusions may have changed. Results
+// derived under one generation don't describe objects excluded by another.
+func (s *Excluder) Generation() uint64 {
+	s.mux.RLock()
+	defer s.mux.RUnlock()
+	return s.generation
 }
 
 func (s *Excluder) Equals(new *Excluder) bool { // nolint:revive

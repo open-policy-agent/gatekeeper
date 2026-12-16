@@ -1802,7 +1802,8 @@ func TestNewRejectsMissingExportSystemWhenExportEnabled(t *testing.T) {
 }
 
 func (am *Manager) writeUnstructuredList(directory string, objects []unstructured.Unstructured) error {
-	return am.writePage(directory, schema.GroupVersionKind{}, &auditPage{
+	_, err := am.writePage(directory, schema.GroupVersionKind{}, &auditPage{
 		UnstructuredList: unstructured.UnstructuredList{Items: objects},
 	})
+	return err
 }

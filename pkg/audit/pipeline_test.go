@@ -85,7 +85,7 @@ func TestAdaptiveList(t *testing.T) {
 			require.NoError(t, err)
 			am := &Manager{client: c}
 			var p *kindPages
-			am.scanKinds(t.Context(), []schema.GroupVersionKind{gvk}, func(schema.GroupVersionKind) bool { return true }, func(attempt *kindPages) {
+			am.scanKinds(t.Context(), nil, []schema.GroupVersionKind{gvk}, func(schema.GroupVersionKind) bool { return true }, func(attempt *kindPages) {
 				<-attempt.done
 				if attempt.retry {
 					require.Error(t, attempt.err)
@@ -137,7 +137,7 @@ func TestScopeChangeRestartsProbe(t *testing.T) {
 		},
 	}).Build()}
 	p := newKindPages(gvk, t.TempDir())
-	require.NoError(t, am.listKind(t.Context(), p, func(schema.GroupVersionKind) bool { return len(limits) > 0 }))
+	require.NoError(t, am.listKind(t.Context(), nil, p, func(schema.GroupVersionKind) bool { return len(limits) > 0 }))
 	require.Equal(t, []int64{1, defaultListLimit}, limits)
 	require.False(t, p.skipped)
 }
@@ -175,7 +175,7 @@ func TestPipelineOverlapsAndDiscardsFailedList(t *testing.T) {
 	defer cancel()
 	run := am.newReviewRun()
 	p := newKindPages(gvk, path.Join(t.TempDir(), "pages"))
-	go func() { p.finish(am.listKind(ctx, p, func(schema.GroupVersionKind) bool { return true })) }()
+	go func() { p.finish(am.listKind(ctx, nil, p, func(schema.GroupVersionKind) bool { return true })) }()
 	totals := map[util.EnforcementAction]int64{}
 	err := am.reviewStream(ctx, p, run, &objectReviewCoverage{}, map[util.KindVersionName]*LimitQueue{}, map[util.KindVersionName]int64{}, totals, "test", &auditExportPublishingState{})
 	<-p.done
@@ -217,7 +217,7 @@ func TestConcurrentListingsAreBounded(t *testing.T) {
 		kinds = append(kinds, schema.GroupVersionKind{Kind: "Item", Group: fmt.Sprint(i)})
 	}
 	seen := map[string]bool{}
-	am.scanKinds(ctx, kinds, func(schema.GroupVersionKind) bool { return true }, func(p *kindPages) {
+	am.scanKinds(ctx, nil, kinds, func(schema.GroupVersionKind) bool { return true }, func(p *kindPages) {
 		<-p.done
 		require.NoError(t, p.err)
 		require.False(t, seen[p.dir])
@@ -235,7 +235,7 @@ func TestConcurrentListingsAreBounded(t *testing.T) {
 	for _, size := range []int{0, 5000} {
 		*auditChunkSize = size
 		peak.Store(0)
-		am.scanKinds(ctx, kinds, func(schema.GroupVersionKind) bool { return true }, func(p *kindPages) {
+		am.scanKinds(ctx, nil, kinds, func(schema.GroupVersionKind) bool { return true }, func(p *kindPages) {
 			<-p.done
 			require.NoError(t, p.err)
 		})
@@ -269,7 +269,7 @@ func TestScopeChangeAfterPrefetchedProbe(t *testing.T) {
 		},
 	}).Build()}
 	var reviewed []schema.GroupVersionKind
-	am.scanKinds(t.Context(), []schema.GroupVersionKind{gvk, other}, func(k schema.GroupVersionKind) bool {
+	am.scanKinds(t.Context(), nil, []schema.GroupVersionKind{gvk, other}, func(k schema.GroupVersionKind) bool {
 		return k == other || active.Load()
 	}, func(p *kindPages) {
 		<-p.done

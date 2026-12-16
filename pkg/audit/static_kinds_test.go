@@ -1,0 +1,354 @@
+package audit
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/open-policy-agent/gatekeeper/v3/apis"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/config/process"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/expansion"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/fakes"
+	"github.com/open-policy-agent/gatekeeper/v3/test/testutils"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	controllerconfig "sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+)
+
+const (
+	staticTenant      = "tenant"
+	testAPIServerName = "kube-apiserver"
+)
+
+var widgetGVK = schema.GroupVersionKind{Group: "audit.example.com", Version: "v1", Kind: "Widget"}
+
+// apiCalls counts what the audit asks of the API server for the two kinds
+// under test. Bytes are those actually read from the response bodies.
+type apiCalls struct {
+	http.RoundTripper
+	pages, probes, watches, bytes atomic.Int64
+	openWatches                   atomic.Int64
+	fail                          atomic.Pointer[func(*http.Request) bool]
+}
+
+type apiCallTotals struct{ pages, probes, watches, bytes int64 }
+
+func (c *apiCalls) take() apiCallTotals {
+	return apiCallTotals{c.pages.Swap(0), c.probes.Swap(0), c.watches.Swap(0), c.bytes.Swap(0)}
+}
+
+type countedBody struct {
+	io.ReadCloser
+	read  *atomic.Int64
+	close func()
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.read.Add(int64(n))
+	return n, err
+}
+
+func (b *countedBody) Close() error {
+	b.close()
+	return b.ReadCloser.Close()
+}
+
+func (c *apiCalls) RoundTrip(req *http.Request) (*http.Response, error) {
+	collection := req.Method == http.MethodGet &&
+		(strings.HasSuffix(req.URL.Path, "/configmaps") || strings.HasSuffix(req.URL.Path, "/widgets"))
+	if !collection {
+		return c.RoundTripper.RoundTrip(req)
+	}
+	if fail := c.fail.Load(); fail != nil && (*fail)(req) {
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403}`)),
+			Request:    req,
+		}, nil
+	}
+	query := req.URL.Query()
+	watching := query.Get("watch") == "true"
+	switch {
+	case watching:
+		c.watches.Add(1)
+	case query.Get("limit") == "1":
+		c.probes.Add(1)
+	default:
+		c.pages.Add(1)
+	}
+	resp, err := c.RoundTripper.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	closed := sync.OnceFunc(func() {})
+	if watching {
+		c.openWatches.Add(1)
+		closed = sync.OnceFunc(func() { c.openWatches.Add(-1) })
+	}
+	resp.Body = &countedBody{resp.Body, &c.bytes, closed}
+	return resp, nil
+}
+
+// staticKindsFixture audits ConfigMaps and a custom resource on a real API
+// server with a policy that passes unless an object or its namespace opts in.
+type staticKindsFixture struct {
+	mgr        manager.Manager
+	deps       *Dependencies
+	client     client.Client
+	calls      *apiCalls
+	constraint *unstructured.Unstructured
+	ctx        context.Context
+}
+
+func newStaticKindsFixture(t *testing.T, objects, payload int) *staticKindsFixture {
+	t.Helper()
+	restore := setAuditGlobalsForReviewTest(t)
+	oldMatch, oldChunk, oldCache, oldTrigger := *auditMatchKindOnly, *auditChunkSize, *auditFromCache, *enableAuditTrigger
+	t.Cleanup(func() {
+		restore()
+		*auditMatchKindOnly, *auditChunkSize, *auditFromCache, *enableAuditTrigger = oldMatch, oldChunk, oldCache, oldTrigger
+	})
+	*apiCacheDir, *auditMatchKindOnly, *auditChunkSize, *auditFromCache, *enableAuditTrigger = t.TempDir(), true, defaultListLimit, false, false
+
+	testScheme := runtime.NewScheme()
+	require.NoError(t, scheme.AddToScheme(testScheme))
+	require.NoError(t, apis.AddToScheme(testScheme))
+	require.NoError(t, apiextensionsv1.AddToScheme(testScheme))
+	testEnv := &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+	}
+	cfg, err := testEnv.Start()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, testEnv.Stop()) })
+	cfg.QPS = -1
+	ctx := context.Background()
+	apiClient, err := client.New(cfg, client.Options{Scheme: testScheme})
+	require.NoError(t, err)
+
+	// envtest runs one real API server as a child process. It publishes
+	// its Lease, but has no kubelet to create its mirror Pod.
+	leases := &unstructured.UnstructuredList{}
+	leases.SetGroupVersionKind(schema.GroupVersionKind{Group: "coordination.k8s.io", Version: "v1", Kind: "LeaseList"})
+	require.Eventually(t, func() bool {
+		return apiClient.List(ctx, leases, client.InNamespace(metav1.NamespaceSystem), client.MatchingLabels{"apiserver.kubernetes.io/identity": testAPIServerName}) == nil && len(leases.Items) == 1
+	}, 10*time.Second, 100*time.Millisecond)
+	host := leases.Items[0].GetLabels()[corev1.LabelHostname]
+	require.NotEmpty(t, host)
+	server := serverPod(host)
+	require.NoError(t, apiClient.Create(ctx, server))
+	server.Status.ContainerStatuses = serverStatus()
+	require.NoError(t, apiClient.Status().Update(ctx, server))
+
+	opa := testutils.SetupDataClient(t)
+	template := fakes.DenyAllRegoTemplate()
+	template.Name = "auditoptin"
+	template.Spec.CRD.Spec.Names.Kind = "AuditOptIn"
+	template.Spec.Targets[0].Code[0].Source.Value = map[string]any{"rego": `package example
+violation[{"msg":"blocked"}] { input.review.namespaceObject.metadata.labels.blocked == "yes" }
+violation[{"msg":"bad"}] { input.review.object.metadata.labels.bad == "yes" }
+violation[{"msg":"mode"}] { input.review.object.spec.mode == "bad" }`}
+	crd, err := opa.CreateCRD(ctx, template)
+	require.NoError(t, err)
+	versionedCRD := &apiextensionsv1.CustomResourceDefinition{}
+	require.NoError(t, apiextensionsv1.Convert_apiextensions_CustomResourceDefinition_To_v1_CustomResourceDefinition(crd, versionedCRD, nil))
+	require.NoError(t, apiClient.Create(ctx, versionedCRD))
+	_, err = opa.AddTemplate(ctx, template)
+	require.NoError(t, err)
+	require.NoError(t, apiClient.Create(ctx, widgetCRD()))
+
+	constraint := fakes.ConstraintFor("AuditOptIn")
+	constraint.Object["spec"] = map[string]any{
+		"enforcementAction": "dryrun",
+		"match": map[string]any{"kinds": []any{
+			map[string]any{"apiGroups": []any{""}, "kinds": []any{"ConfigMap"}},
+			map[string]any{"apiGroups": []any{widgetGVK.Group}, "kinds": []any{widgetGVK.Kind}},
+		}},
+	}
+	require.Eventually(t, func() bool { return apiClient.Create(ctx, constraint) == nil },
+		10*time.Second, 50*time.Millisecond, "constraint CRD did not become available")
+	_, err = opa.AddConstraint(ctx, constraint)
+	require.NoError(t, err)
+
+	require.NoError(t, apiClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: staticTenant}}))
+	require.Eventually(t, func() bool { return apiClient.Create(ctx, staticWidget("widget-0", staticTenant)) == nil },
+		10*time.Second, 50*time.Millisecond, "widget CRD did not become available")
+	data := strings.Repeat("x", payload)
+	var wg sync.WaitGroup
+	var failed atomic.Pointer[error]
+	for worker := range 16 {
+		wg.Go(func() {
+			for i := worker; i < objects; i += 16 {
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cm-%d", i), Namespace: staticTenant}, Data: map[string]string{"payload": data}}
+				if err := apiClient.Create(ctx, cm); err != nil {
+					failed.Store(&err)
+				}
+				if i == 0 {
+					continue
+				}
+				if err := apiClient.Create(ctx, staticWidget(fmt.Sprintf("widget-%d", i), staticTenant)); err != nil {
+					failed.Store(&err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if err := failed.Load(); err != nil {
+		require.NoError(t, *err)
+	}
+
+	f := &staticKindsFixture{client: apiClient, constraint: constraint, calls: &apiCalls{}}
+	managerConfig := rest.CopyConfig(cfg)
+	managerConfig.Wrap(func(rt http.RoundTripper) http.RoundTripper {
+		f.calls.RoundTripper = rt
+		return f.calls
+	})
+	skipNameValidation := true
+	f.mgr, err = manager.New(managerConfig, manager.Options{
+		Scheme:     testScheme,
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Controller: controllerconfig.Controller{SkipNameValidation: &skipNameValidation},
+	})
+	require.NoError(t, err)
+	f.deps = &Dependencies{
+		Client:          opa,
+		ProcessExcluder: process.New(),
+		ExpansionSystem: expansion.NewSystem(nil),
+	}
+	f.ctx = logf.IntoContext(ctx, log)
+	return f
+}
+
+func widgetCRD() *apiextensionsv1.CustomResourceDefinition {
+	return &apiextensionsv1.CustomResourceDefinition{
+		ObjectMeta: metav1.ObjectMeta{Name: "widgets." + widgetGVK.Group},
+		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
+			Group: widgetGVK.Group,
+			Scope: apiextensionsv1.NamespaceScoped,
+			Names: apiextensionsv1.CustomResourceDefinitionNames{Plural: "widgets", Singular: "widget", Kind: widgetGVK.Kind, ListKind: "WidgetList"},
+			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
+				Name: widgetGVK.Version, Served: true, Storage: true,
+				Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
+					Type: "object",
+					Properties: map[string]apiextensionsv1.JSONSchemaProps{"spec": {
+						Type:       "object",
+						Properties: map[string]apiextensionsv1.JSONSchemaProps{"size": {Type: "integer"}},
+					}},
+				}},
+			}},
+		},
+	}
+}
+
+func staticWidget(name, namespace string) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{Object: map[string]any{"spec": map[string]any{"size": int64(1)}}}
+	u.SetGroupVersionKind(widgetGVK)
+	u.SetName(name)
+	u.SetNamespace(namespace)
+	return u
+}
+
+func (f *staticKindsFixture) totalViolations(t *testing.T) int64 {
+	t.Helper()
+	u := f.constraint.DeepCopy()
+	require.NoError(t, f.client.Get(f.ctx, client.ObjectKeyFromObject(u), u))
+	total, _, err := unstructured.NestedInt64(u.Object, "status", "totalViolations")
+	require.NoError(t, err)
+	return total
+}
+
+// procCPU returns the CPU seconds consumed so far by this process, or by the
+// envtest API server and etcd it started. It reads zero without /proc.
+func procCPU(controlPlane bool) float64 {
+	var ticks int64
+	self := strconv.Itoa(os.Getpid())
+	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, file := range stats {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		name, rest, ok := strings.Cut(string(raw), ") ")
+		fields := strings.Fields(rest)
+		if !ok || len(fields) < 13 {
+			continue
+		}
+		pid, command, _ := strings.Cut(name, " (")
+		if controlPlane {
+			if fields[1] != self || (command != testAPIServerName && command != "etcd") {
+				continue
+			}
+		} else if pid != self {
+			continue
+		}
+		user, _ := strconv.ParseInt(fields[11], 10, 64)
+		system, _ := strconv.ParseInt(fields[12], 10, 64)
+		ticks += user + system
+	}
+	return float64(ticks) / 100
+}
+
+// TestAuditStaticKindLoad reports the API work of repeated audits over two
+// large kinds. It only uses the audit entry point, so the same file measures
+// any revision. AUDIT_LOAD_OBJECTS sets the objects per kind and
+// AUDIT_LOAD_CHURN how many ConfigMaps change before each measured audit.
+func TestAuditStaticKindLoad(t *testing.T) {
+	objects, _ := strconv.Atoi(os.Getenv("AUDIT_LOAD_OBJECTS"))
+	if objects == 0 {
+		t.Skip("set AUDIT_LOAD_OBJECTS to measure")
+	}
+	churn, _ := strconv.Atoi(os.Getenv("AUDIT_LOAD_CHURN"))
+	f := newStaticKindsFixture(t, objects, 2048)
+	am, err := New(f.mgr, f.deps)
+	require.NoError(t, err)
+	for round := range 9 {
+		if round >= 3 {
+			for i := range churn {
+				cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cm-%d", (round*churn+i)%objects), Namespace: staticTenant}}
+				require.NoError(t, f.client.Patch(f.ctx, cm, client.RawPatch("application/merge-patch+json", fmt.Appendf(nil, `{"data":{"round":"%d"}}`, round))))
+			}
+		}
+		f.calls.take()
+		start, own, server := time.Now(), procCPU(false), procCPU(true)
+		require.NoError(t, am.audit(f.ctx))
+		calls := f.calls.take()
+		require.Zero(t, f.totalViolations(t))
+		t.Logf("audit=%d objects=%d churn=%d seconds=%.2f list_pages=%d list_probes=%d watches=%d response_mib=%.2f audit_cpu_s=%.2f control_plane_cpu_s=%.2f",
+			round+1, objects, churn, time.Since(start).Seconds(), calls.pages, calls.probes, calls.watches,
+			float64(calls.bytes)/(1<<20), procCPU(false)-own, procCPU(true)-server)
+	}
+}
+
+func serverPod(host string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver-" + host, Namespace: metav1.NamespaceSystem, Labels: map[string]string{"component": testAPIServerName}},
+		Spec:       corev1.PodSpec{NodeName: host, Containers: []corev1.Container{{Name: testAPIServerName, Image: "test"}}},
+	}
+}
+
+func serverStatus() []corev1.ContainerStatus {
+	return []corev1.ContainerStatus{{Name: testAPIServerName, Image: "test", ImageID: "test-image", Ready: true}}
+}
