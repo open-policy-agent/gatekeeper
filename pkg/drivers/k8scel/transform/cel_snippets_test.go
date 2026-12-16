@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/drivers/k8scel/schema"
@@ -1323,4 +1324,108 @@ func BenchmarkNamespaceCondition(b *testing.B) {
 			}
 		})
 	}
+}
+
+func compileCondition(t *testing.T, expression string) cel.ConditionEvaluator {
+	t.Helper()
+	compiler, err := cel.NewCompositedCompiler(environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	evaluator := compiler.CompileCondition([]cel.ExpressionAccessor{&matchconditions.MatchCondition{Name: "condition", Expression: expression}}, cel.OptionalVariableDeclarations{HasParams: true}, environment.StoredExpressions)
+	if errs := evaluator.CompilationErrors(); len(errs) != 0 {
+		t.Fatal(expression, errs)
+	}
+	return evaluator
+}
+
+// evaluateCondition returns the outcome of one match condition and the CEL
+// cost the API server charges for it.
+func evaluateCondition(t *testing.T, evaluator cel.ConditionEvaluator, request *admissionv1.AdmissionRequest, parameter string) (result string, cost int64) {
+	t.Helper()
+	attrs, err := RequestToVersionedAttributes(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	param := &unstructured.Unstructured{}
+	if err := json.Unmarshal([]byte(parameter), &param.Object); err != nil {
+		t.Fatal(err)
+	}
+	const budget = int64(1 << 40)
+	results, remaining, err := evaluator.ForInput(context.Background(), attrs, cel.CreateAdmissionRequest(attrs.Attributes, metav1.GroupVersionResource(attrs.GetResource()), metav1.GroupVersionKind(attrs.VersionedKind)), cel.OptionalVariableBindings{VersionedParams: param}, nil, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results[0].Error != nil {
+		return "error", budget - remaining
+	}
+	return fmt.Sprint(results[0].EvalResult.Value()), budget - remaining
+}
+
+// The object matchers used to iterate over [object, oldObject]. Testing
+// object and then oldObject must decide every request the same way, fail on
+// the same inputs and never cost the API server more CEL budget.
+func TestObjectMatchersKeepListSemantics(t *testing.T) {
+	object := func(metadata string) runtime.RawExtension {
+		return runtime.RawExtension{Raw: []byte(`{"apiVersion":"v1","kind":"ConfigMap"` + metadata + `}`)}
+	}
+	teamA, teamB := object(`,"metadata":{"name":"sample","namespace":"team-a"}`), object(`,"metadata":{"name":"other","namespace":"team-b"}`)
+	requests := map[string]*admissionv1.AdmissionRequest{
+		"create":                 {Operation: admissionv1.Create, Object: teamA},
+		"delete":                 {Operation: admissionv1.Delete, OldObject: teamB},
+		"update":                 {Operation: admissionv1.Update, Object: teamA, OldObject: teamB},
+		"update reversed":        {Operation: admissionv1.Update, Object: teamB, OldObject: teamA},
+		"no objects":             {Operation: admissionv1.Connect},
+		"cluster scoped":         {Operation: admissionv1.Create, Object: object(`,"metadata":{"name":"sample"}`)},
+		"empty namespace":        {Operation: admissionv1.Create, Object: object(`,"metadata":{"name":"sample","namespace":""}`)},
+		"generated name":         {Operation: admissionv1.Create, Object: object(`,"metadata":{"generateName":"sam","namespace":"team-a"}`)},
+		"no metadata":            {Operation: admissionv1.Create, Object: object(``)},
+		"no metadata, then some": {Operation: admissionv1.Update, Object: object(``), OldObject: teamA},
+		"some, then no metadata": {Operation: admissionv1.Update, Object: teamB, OldObject: object(``)},
+		"unnamed":                {Operation: admissionv1.Create, Object: object(`,"metadata":{"namespace":"team-a"}`)},
+	}
+	for _, request := range requests {
+		request.Kind = metav1.GroupVersionKind{Version: "v1", Kind: "ConfigMap"}
+	}
+	selectors := map[string][]string{
+		"name": {`"sample"`, `"sam*"`, `"*"`, `"other"`, `"*er"`, `""`, `5`, `["sample"]`},
+		"namespaces": {
+			`[]`, `["team-a"]`, `["team-b"]`, `["team-*"]`, `["*-a"]`, `["other"]`, `["other","team-a"]`,
+			`["a","b","c","d","e","f","g","h","team-a"]`, `["a","b","c","d","e","f","g","h","i"]`, `["a","b","c","d","e","f","g","h","team-*"]`,
+			`"team-a"`, `[1,2]`, `{"team-a":true}`,
+		},
+	}
+	selectors["excludedNamespaces"] = selectors["namespaces"]
+	predicates := map[string]string{"name": matchNameObject, "namespaces": matchNamespacesObject, "excludedNamespaces": matchExcludedNamespacesObject}
+	current := map[string]string{"name": matchNameGlob, "namespaces": matchNamespacesGlob, "excludedNamespaces": matchExcludedNamespacesGlob}
+
+	outcomes := map[string]int{}
+	for field, predicate := range predicates {
+		list := compileCondition(t, "!params.?spec.?match.?"+field+".hasValue() || [object, oldObject].exists(obj, "+strings.ReplaceAll(predicate, "$obj", "obj")+")")
+		either := compileCondition(t, current[field])
+		parameters := []string{`{}`, `{"spec":{}}`, `{"spec":{"match":{}}}`, `{"spec":{"match":null}}`}
+		for _, selector := range selectors[field] {
+			parameters = append(parameters, `{"spec":{"match":{"`+field+`":`+selector+`}}}`)
+		}
+		for name, request := range requests {
+			for _, parameter := range parameters {
+				want, wantCost := evaluateCondition(t, list, request, parameter)
+				got, gotCost := evaluateCondition(t, either, request, parameter)
+				if got != want {
+					t.Errorf("%s, %s, %s: got %s, the list form gives %s", field, name, parameter, got, want)
+				}
+				if gotCost > wantCost {
+					t.Errorf("%s, %s, %s: costs %d, the list form costs %d", field, name, parameter, gotCost, wantCost)
+				}
+				outcomes[want]++
+			}
+		}
+	}
+	// The comparison is only meaningful if the inputs reach every outcome.
+	for _, outcome := range []string{"true", "false", "error"} {
+		if outcomes[outcome] == 0 {
+			t.Errorf("no input evaluated to %s", outcome)
+		}
+	}
+	t.Logf("compared %v", outcomes)
 }

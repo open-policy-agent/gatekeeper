@@ -72,6 +72,31 @@ var workloadRules = []workloadRule{
 	{"BenchRule7", workloadTenantRego, workloadTenantCEL, "phase1-rule-7", workloadClaimGroup, "SandboxClaim"},
 }
 
+// workloadConstraintMetadata is what the constraint controller keeps of a
+// Constraint created with kubectl apply and updated by an audit: everything
+// but the status.
+func workloadConstraintMetadata(kind, name, group, match string) map[string]any {
+	applied := fmt.Sprintf(`{"apiVersion":"constraints.gatekeeper.sh/v1beta1","kind":%q,"metadata":{"annotations":{},"name":%q},"spec":{"enforcementAction":"deny","match":{"kinds":[{"apiGroups":[%q],"kinds":[%q]}],"namespaces":[%q]}}}`+"\n", kind, name, group, match, workloadNamespace)
+	return map[string]any{
+		"name": name, "uid": "5b4a0de1-9cf8-4a6b-9a4c-7a1ad0f2c0aa", "resourceVersion": "184467", "generation": int64(1),
+		"creationTimestamp": "2026-12-15T15:20:41Z",
+		"annotations":       map[string]any{"kubectl.kubernetes.io/last-applied-configuration": applied},
+		"managedFields": []any{
+			map[string]any{
+				"manager": "kubectl-client-side-apply", "operation": "Update", "apiVersion": "constraints.gatekeeper.sh/v1beta1", "time": "2026-12-15T15:20:41Z", "fieldsType": "FieldsV1",
+				"fieldsV1": map[string]any{
+					"f:metadata": map[string]any{"f:annotations": map[string]any{".": map[string]any{}, "f:kubectl.kubernetes.io/last-applied-configuration": map[string]any{}}},
+					"f:spec":     map[string]any{".": map[string]any{}, "f:enforcementAction": map[string]any{}, "f:match": map[string]any{".": map[string]any{}, "f:kinds": map[string]any{}, "f:namespaces": map[string]any{}}},
+				},
+			},
+			map[string]any{
+				"manager": "gatekeeper", "operation": "Update", "apiVersion": "constraints.gatekeeper.sh/v1beta1", "time": "2026-12-15T15:21:58Z", "fieldsType": "FieldsV1", "subresource": "status",
+				"fieldsV1": map[string]any{"f:status": map[string]any{".": map[string]any{}, "f:auditTimestamp": map[string]any{}, "f:byPod": map[string]any{}, "f:totalViolations": map[string]any{}}},
+			},
+		},
+	}
+}
+
 func workloadClient(tb testing.TB, cel bool) *constraintclient.Client {
 	tb.Helper()
 	celDriver, err := k8scel.New()
@@ -112,7 +137,7 @@ func workloadClient(tb testing.TB, cel bool) *constraintclient.Client {
 		constraint := &unstructured.Unstructured{Object: map[string]any{
 			"apiVersion": "constraints.gatekeeper.sh/v1beta1",
 			"kind":       rule.kind,
-			"metadata":   map[string]any{"name": "rule" + rule.kind[len(rule.kind)-1:]},
+			"metadata":   workloadConstraintMetadata(rule.kind, "rule"+rule.kind[len(rule.kind)-1:], rule.group, rule.match),
 			"spec": map[string]any{"enforcementAction": "deny", "match": map[string]any{
 				"namespaces": []any{workloadNamespace},
 				"kinds":      []any{map[string]any{"apiGroups": []any{rule.group}, "kinds": []any{rule.match}}},

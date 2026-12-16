@@ -71,6 +71,7 @@ type validatorWrapper struct {
 	validator validating.Validator
 	cacheable bool
 	listPaths [][]string
+	params    map[string]*paramsCache
 }
 
 func (d *Driver) Name() string {
@@ -211,7 +212,13 @@ func (d *Driver) AddTemplate(_ context.Context, ct *templates.ConstraintTemplate
 	listPaths, stable := stableInputs(source)
 	d.mux.Lock()
 	defer d.mux.Unlock()
+	// Updates to the same template do not replay its Constraints.
+	params := make(map[string]*paramsCache)
+	if old := d.validators[ct.GetName()]; old != nil {
+		params = old.params
+	}
 	d.validators[ct.GetName()] = &validatorWrapper{
+		params:    params,
 		validator: validator,
 		cacheable: *failurePolicy == admissionregistrationv1.Fail && stable,
 		listPaths: listPaths,
@@ -226,11 +233,27 @@ func (d *Driver) RemoveTemplate(_ context.Context, ct *templates.ConstraintTempl
 	return nil
 }
 
-func (d *Driver) AddConstraint(_ context.Context, _ *unstructured.Unstructured) error {
+func (d *Driver) AddConstraint(_ context.Context, constraint *unstructured.Unstructured) error {
+	if constraint == nil {
+		return nil
+	}
+	d.mux.Lock()
+	defer d.mux.Unlock()
+	if v := d.validators[strings.ToLower(constraint.GetKind())]; v != nil {
+		v.params[constraint.GetName()] = &paramsCache{}
+	}
 	return nil
 }
 
-func (d *Driver) RemoveConstraint(_ context.Context, _ *unstructured.Unstructured) error {
+func (d *Driver) RemoveConstraint(_ context.Context, constraint *unstructured.Unstructured) error {
+	if constraint == nil {
+		return nil
+	}
+	d.mux.Lock()
+	defer d.mux.Unlock()
+	if v := d.validators[strings.ToLower(constraint.GetKind())]; v != nil {
+		delete(v.params, constraint.GetName())
+	}
 	return nil
 }
 
@@ -326,7 +349,8 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 				}
 			}
 		}
-		response := validator.Validate(ctx, versionedAttr.GetResource(), versionedAttr, constraint, namespace, celAPI.PerCallLimit, nil)
+		params := wrappedValidator.params[constraint.GetName()].get(constraint)
+		response := validator.Validate(ctx, versionedAttr.GetResource(), versionedAttr, params, namespace, celAPI.PerCallLimit, nil)
 
 		for _, decision := range response.Decisions {
 			if decision.Action == validating.ActionDeny {
