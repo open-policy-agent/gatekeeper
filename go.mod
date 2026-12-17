@@ -15,7 +15,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/onsi/gomega v1.44.0
 	github.com/open-policy-agent/cert-controller v0.16.1-0.20261117234107-32045c478dc2
-	github.com/open-policy-agent/frameworks/constraint v0.0.0-20261207015924-d5552c6adcde
+	github.com/open-policy-agent/frameworks/constraint v0.0.0-20261217005959-b615f37a1f01
 	github.com/open-policy-agent/opa v1.23.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0
@@ -156,6 +156,3 @@ require (
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
-
-// Remove this replacement once upstream includes the review APIs from https://github.com/sozercan/frameworks/pull/2.
-replace github.com/open-policy-agent/frameworks/constraint => github.com/sozercan/frameworks/constraint v0.0.0-20261217005959-b615f37a1f01
