@@ -910,6 +910,8 @@ func TestMatchScope(t *testing.T) {
 	}
 	namespaced := target{name: "namespaced", group: "", kind: "ConfigMap", namespace: "somens", requestNamespace: "somens"}
 	namespacedRequestOnly := target{name: "namespaced_request_only", group: "", kind: "ConfigMap", requestNamespace: "somens"}
+	// metadata.namespace is set while the admission request namespace is empty.
+	namespacedMetadataOnly := target{name: "namespaced_metadata_only", group: "", kind: "ConfigMap", namespace: "somens"}
 	clusterScoped := target{name: "cluster_scoped", group: "rbac.authorization.k8s.io", kind: "ClusterRole"}
 	namespaceObject := target{name: "namespace_object", group: "", kind: "Namespace", requestNamespace: "somens"}
 	noMetadata := target{name: "no_metadata", group: "example.com", kind: "Thing", noMetadata: true}
@@ -929,6 +931,8 @@ func TestMatchScope(t *testing.T) {
 		{name: "null scope matches", scope: nil, setScope: true, target: clusterScoped, shouldMatch: true},
 		{name: "Namespaced matches namespaced", scope: "Namespaced", setScope: true, target: namespaced, shouldMatch: true},
 		{name: "Namespaced matches request namespace", scope: "Namespaced", setScope: true, target: namespacedRequestOnly, shouldMatch: true},
+		{name: "Namespaced matches metadata namespace", scope: "Namespaced", setScope: true, target: namespacedMetadataOnly, shouldMatch: true},
+		{name: "Cluster skips metadata namespace", scope: "Cluster", setScope: true, target: namespacedMetadataOnly, shouldMatch: false},
 		{name: "Namespaced skips cluster scoped", scope: "Namespaced", setScope: true, target: clusterScoped, shouldMatch: false},
 		{name: "Namespaced skips Namespace", scope: "Namespaced", setScope: true, target: namespaceObject, shouldMatch: false},
 		{name: "Namespaced skips no metadata", scope: "Namespaced", setScope: true, target: noMetadata, shouldMatch: false},
