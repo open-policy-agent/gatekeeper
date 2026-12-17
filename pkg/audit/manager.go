@@ -95,6 +95,7 @@ type Manager struct {
 	// auditCache lists objects from the audit's cache if auditFromCache is enabled.
 	auditCache *CacheLister
 	passes     *passCache
+	listLimits map[schema.GroupVersionKind]int64
 
 	expansionSystem *expansion.System
 	exportSystem    export.Exporter
@@ -280,12 +281,11 @@ func (am *Manager) audit(ctx context.Context) error {
 		Errors:       make(map[string]error),
 	}
 	am.startAuditExport(&auditExportPublishingState, timestamp)
-	unchangedKinds := 0
 	// record audit latency
 	defer func() {
 		endTime := time.Now()
 		latency := endTime.Sub(startTime)
-		logFinish(am.log.WithValues("unchangedKinds", unchangedKinds), latency)
+		logFinish(am.log, latency)
 		if err := am.reporter.reportLatency(latency); err != nil {
 			am.log.Error(err, "failed to report latency")
 		}
@@ -335,9 +335,6 @@ func (am *Manager) audit(ctx context.Context) error {
 		err := am.auditResources(ctx, constraintsGVKs, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, &auditExportPublishingState)
 		if err != nil {
 			return err
-		}
-		if am.passes != nil {
-			unchangedKinds = am.passes.unchanged
 		}
 	}
 
@@ -468,12 +465,6 @@ func (am *Manager) auditResources(
 	}
 
 	run := am.newReviewRun()
-	if completeDiscovery && run.previous != nil && run.previous.bookmarkCooldown == 0 && len(run.previous.kinds) != 0 && *auditChunkSize == defaultListLimit {
-		// Probe failure only disables whole-kind reuse for this scan.
-		run.probes, _ = client.NewWithWatch(am.mgr.GetConfig(), client.Options{
-			Scheme: am.mgr.GetScheme(), Mapper: probeMapper(serverResourceLists),
-		})
-	}
 
 	matchedKinds := make(map[string]bool)
 	if *auditMatchKindOnly {
@@ -556,7 +547,7 @@ func (am *Manager) auditResources(
 	var deniedKinds []schema.GroupVersionKind
 	retried := false
 	var coverage objectReviewCoverage
-	am.scanKinds(ctx, run, kinds, matches, func(p *kindPages) {
+	am.scanKinds(ctx, kinds, matches, func(p *kindPages) {
 		gvk := p.gvk
 		logger := am.log.V(logging.DebugLevel).WithValues("group", gvk.Group, "version", gvk.Version, "kind", gvk.Kind)
 		// Keep external calls and other non-reusable reviews behind a
@@ -564,7 +555,6 @@ func (am *Manager) auditResources(
 		if run.next == nil || !run.allCacheable || am.expansionSystem.HasTemplatesForGVK(gvk) {
 			<-p.done
 		}
-		run.next.begin(gvk)
 		var reviewErr error
 		kindCoverage := coverage
 		if p.available(0) {
@@ -572,7 +562,6 @@ func (am *Manager) auditResources(
 			reviewErr = am.reviewStream(ctx, p, run, &kindCoverage, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, timestamp, auditExportPublishingState)
 		}
 		<-p.done
-		complete := false
 		switch {
 		case p.retry:
 			retried = true
@@ -589,14 +578,10 @@ func (am *Manager) auditResources(
 		case p.skipped:
 			readableProbe = true
 		default:
-			// Every object of an unchanged kind passed its last review.
-			kindCoverage.reviewed = kindCoverage.reviewed || p.kept != nil
 			coverage = kindCoverage
 			reviewedKind = true
-			complete = true
 			logger.Info("Review complete for GVK")
 		}
-		run.next.finish(p, run.previous, complete)
 		if p.count > 0 || p.err != nil {
 			if err := os.RemoveAll(p.dir); err != nil {
 				errs = appendAuditError(errs, fmt.Errorf("cleaning audit spool: %w", err))
@@ -697,7 +682,7 @@ func (am *Manager) auditFromCache(ctx context.Context) ([]Result, []error) {
 			if run.previous != nil {
 				prior, ok := run.previous.passes[key]
 				if ok && sameNamespace(prior.stamp, ns.stamp) && am.opa.PolicyRevisionCurrent(run.previous.revision) {
-					run.next.record(obj.GroupVersionKind(), key, passEntry{ns.stamp, 1}, 1)
+					run.next.record(key, passEntry{ns.stamp, 1}, 1)
 					continue
 				}
 			}
@@ -721,7 +706,7 @@ func (am *Manager) auditFromCache(ctx context.Context) ([]Result, []error) {
 
 		violations := resp.Results()
 		if reusable && au.Cacheable() && len(violations) == 0 {
-			run.next.record(obj.GroupVersionKind(), key, passEntry{ns.stamp, 1}, 0)
+			run.next.record(key, passEntry{ns.stamp, 1}, 0)
 		}
 		for _, r := range violations {
 			results = append(results, Result{

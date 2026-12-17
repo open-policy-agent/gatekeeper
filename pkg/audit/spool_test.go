@@ -30,13 +30,12 @@ func BenchmarkAuditPageSpool(b *testing.B) {
 		b.SetBytes(int64(count * len(raw)))
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, err := am.writePage(dir, gvk, page); err != nil {
+			if err := am.writePage(dir, gvk, page); err != nil {
 				b.Fatal(err)
 			}
 		}
 	})
-	_, err := am.writePage(dir, gvk, page)
-	require.NoError(b, err)
+	require.NoError(b, am.writePage(dir, gvk, page))
 	b.Run("read", func(b *testing.B) {
 		ctx := b.Context()
 		b.SetBytes(int64(count * len(raw)))
@@ -90,8 +89,7 @@ func TestSpoolFrames(t *testing.T) {
 	}
 	dir := t.TempDir()
 	am := &Manager{}
-	_, err := am.writePage(dir, schema.GroupVersionKind{}, &auditPage{rawItems: items})
-	require.NoError(t, err)
+	require.NoError(t, am.writePage(dir, schema.GroupVersionKind{}, &auditPage{rawItems: items}))
 	data, err := os.ReadFile(path.Join(dir, auditObjectsFile))
 	require.NoError(t, err)
 	n := 0

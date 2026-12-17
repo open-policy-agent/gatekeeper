@@ -130,7 +130,6 @@ violation[{"msg": "clock"}] { time.now_ns() == 0 }`}
 		run := am.newReviewRun()
 		require.False(t, run.allCacheable, "mixed policy sets must wait for LIST completion")
 		require.NotNil(t, run.next)
-		run.next.begin(gvk)
 		seen := 0
 		err := am.reviewFile(t.Context(), run, gvk, path.Join(dir, auditObjectsFile), func(r reviewOutcome) {
 			require.NoError(t, r.err)
@@ -139,7 +138,7 @@ violation[{"msg": "clock"}] { time.now_ns() == 0 }`}
 		})
 		require.NoError(t, err)
 		require.Equal(t, 2, seen)
-		require.Equal(t, wantPasses, run.next.kinds[gvk].objects)
+		require.Len(t, run.next.passes, wantPasses)
 		require.False(t, run.next.hasBatches)
 		require.Equal(t, wantHits, run.next.hits)
 		require.NoError(t, am.finishReviewRun(run, true))

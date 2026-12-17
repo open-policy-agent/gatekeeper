@@ -7,7 +7,6 @@ import (
 
 	configv1alpha1 "github.com/open-policy-agent/gatekeeper/v3/apis/config/v1alpha1"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/wildcard"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 func TestExactOrWildcardMatch(t *testing.T) {
@@ -244,22 +243,5 @@ func TestGetExcludedNamespacesSorted(t *testing.T) {
 		if !slices.Equal(got, want) {
 			t.Fatalf("GetExcludedNamespaces = %v, want %v", got, want)
 		}
-	}
-}
-
-func TestGenerationFollowsExclusionChanges(t *testing.T) {
-	excluder := New()
-	initial := excluder.Generation()
-	excluder.Add([]configv1alpha1.MatchEntry{{Processes: []string{"audit"}, ExcludedNamespaces: []wildcard.Wildcard{"kube-*"}}})
-	added := excluder.Generation()
-	if added <= initial {
-		t.Fatalf("generation %d did not advance past %d after Add", added, initial)
-	}
-	if _, err := excluder.IsNamespaceExcluded(Audit, &unstructured.Unstructured{}); err != nil || excluder.Generation() != added {
-		t.Fatalf("a read changed the generation to %d: %v", excluder.Generation(), err)
-	}
-	excluder.Replace(New())
-	if excluder.Generation() <= added {
-		t.Fatalf("generation %d did not advance past %d after Replace", excluder.Generation(), added)
 	}
 }

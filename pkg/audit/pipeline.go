@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptrace"
 	"os"
 	"path"
 	"runtime"
@@ -61,17 +60,7 @@ type kindPages struct {
 	skipped bool
 	fixed   bool
 	retry   bool
-
-	// Set by the lister and read once it is done. A kept kind has no
-	// batches. Otherwise the rest describes the LIST that was spooled.
-	kept       *kindPass
-	changed    bool
-	objects    int
-	listBytes  int64
-	version    string
-	serving    string
-	connection listConnection
-	excluder   uint64
+	limit   int64
 }
 
 func newKindPages(gvk schema.GroupVersionKind, dir string) *kindPages {
@@ -125,26 +114,21 @@ func (p *kindPages) reviewable(index int) bool {
 	}
 }
 
-func (am *Manager) listKind(ctx context.Context, run *reviewRun, p *kindPages, matches func(schema.GroupVersionKind) bool) error {
+func (am *Manager) listKind(ctx context.Context, p *kindPages, matches func(schema.GroupVersionKind) bool) error {
 	gvk := p.gvk
 	logger := am.log.V(logging.DebugLevel).WithValues("group", gvk.Group, "version", gvk.Version, "kind", gvk.Kind)
 	logger.Info("Listing objects for GVK")
 	adaptive := !p.fixed && *auditChunkSize == defaultListLimit
 	probe := !matches(gvk)
-	if am.processExcluder != nil {
-		p.excluder = am.processExcluder.Generation()
-	}
-	if !probe && adaptive && run != nil && run.previous != nil && run.previous.kinds[gvk] != nil {
-		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: p.connection.observe})
-		if am.kindUnchanged(ctx, run, p) {
-			return nil
-		}
-	}
 	opts := &client.ListOptions{Limit: int64(*auditChunkSize)}
 	if probe {
 		// Preserve discovery, REST mapping and LIST authorization failures
 		// even when no active policy needs this kind.
 		opts.Limit = 1
+	} else if adaptive && p.limit > defaultListLimit {
+		// A previous successful LIST supplies only a size estimate. Always
+		// start a fresh snapshot and keep the enlarged response byte limit.
+		opts.Limit = p.limit
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -186,16 +170,6 @@ func (am *Manager) listKind(ctx context.Context, run *reviewRun, p *kindPages, m
 				continue
 			}
 		}
-		// Only count the retained snapshot, not a discarded sample.
-		if adaptive && run != nil && run.next != nil {
-			p.listBytes += int64(page.rawSize())
-		}
-		// Pages of one snapshot share its resourceVersion.
-		if opts.Continue == "" {
-			p.version = page.GetResourceVersion()
-		} else if p.version != page.GetResourceVersion() {
-			p.version = ""
-		}
 		for lo := 0; lo < page.itemCount(); lo += defaultListLimit {
 			dir := p.batchDir(p.count)
 			if p.count == 0 {
@@ -207,15 +181,14 @@ func (am *Manager) listKind(ctx context.Context, run *reviewRun, p *kindPages, m
 				return fmt.Errorf("creating audit spool directory: %w", err)
 			}
 			batch := page.batch(lo, min(lo+defaultListLimit, page.itemCount()))
-			written, err := am.writePage(dir, gvk, batch)
-			if err != nil {
+			if err := am.writePage(dir, gvk, batch); err != nil {
 				return fmt.Errorf("writing audit spool: %w", err)
 			}
-			p.objects += written
 			p.publish()
 		}
 		opts.Continue = page.GetContinue()
 		if opts.Continue == "" {
+			p.limit = opts.Limit
 			logger.Info("Finished listing objects for GVK", "batches", p.count)
 			return nil
 		}
@@ -226,7 +199,7 @@ func (am *Manager) listKind(ctx context.Context, run *reviewRun, p *kindPages, m
 // List at most two kinds ahead of the ordered collector. Each kind owns a
 // separate directory until its last worker exits. Only one kind at a time
 // consumes the review CPU budget or publishes results.
-func (am *Manager) scanKinds(ctx context.Context, run *reviewRun, kinds []schema.GroupVersionKind, matches func(schema.GroupVersionKind) bool, consume func(*kindPages)) {
+func (am *Manager) scanKinds(ctx context.Context, kinds []schema.GroupVersionKind, matches func(schema.GroupVersionKind) bool, consume func(*kindPages)) {
 	// Put probes last so a small, unmatched kind can't block prefetch of
 	// the next expensive LIST. The live scope is checked again by listKind.
 	slices.SortFunc(kinds, func(a, b schema.GroupVersionKind) int {
@@ -250,18 +223,19 @@ func (am *Manager) scanKinds(ctx context.Context, run *reviewRun, kinds []schema
 	// The collector drains workers and removes the spool before a retry.
 	// Neither a retry nor a rescan needs another scope probe.
 	full := func(schema.GroupVersionKind) bool { return true }
+	// The ordered collector owns both maps. Never carry forward limits
+	// for failed, skipped or undiscovered kinds.
+	previous := am.listLimits
+	am.listLimits = make(map[schema.GroupVersionKind]int64)
 	collect := func(p *kindPages) {
-		// The first available batch rules out a skip. Otherwise the lister
-		// has finished and we can safely inspect its reuse decision.
-		if !p.available(0) && p.kept != nil && !am.canKeep(ctx, run, p) && ctx.Err() == nil {
-			p = newKindPages(p.gvk, p.dir)
-			go func() { p.finish(am.listKind(ctx, nil, p, full)) }()
-		}
 		consume(p)
+		if p.err == nil && !p.skipped && p.limit > defaultListLimit && *auditChunkSize == defaultListLimit {
+			am.listLimits[p.gvk] = p.limit
+		}
 		if p.retry && ctx.Err() == nil {
 			retry := newKindPages(p.gvk, p.dir)
 			retry.fixed = true
-			go func() { retry.finish(am.listKind(ctx, run, retry, full)) }()
+			go func() { retry.finish(am.listKind(ctx, retry, full)) }()
 			consume(retry)
 		}
 	}
@@ -270,9 +244,10 @@ func (am *Manager) scanKinds(ctx context.Context, run *reviewRun, kinds []schema
 	for i := 0; len(pending) > 0 || i < len(ordered); {
 		for len(pending) < window && i < len(ordered) {
 			p := newKindPages(ordered[i], path.Join(*apiCacheDir, fmt.Sprintf("list-%d", i)))
+			p.limit = previous[p.gvk]
 			pending = append(pending, p)
 			i++
-			go func() { p.finish(am.listKind(ctx, run, p, matches)) }()
+			go func() { p.finish(am.listKind(ctx, p, matches)) }()
 		}
 		p := pending[0]
 		collect(p)
@@ -296,7 +271,7 @@ func (am *Manager) scanKinds(ctx context.Context, run *reviewRun, kinds []schema
 				continue
 			}
 			p := newKindPages(prior.gvk, prior.dir)
-			go func() { p.finish(am.listKind(ctx, run, p, full)) }()
+			go func() { p.finish(am.listKind(ctx, p, full)) }()
 			collect(p)
 		}
 		if len(remaining) == len(skipped) {

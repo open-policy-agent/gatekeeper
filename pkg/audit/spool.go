@@ -75,7 +75,6 @@ func (p *auditPage) UnmarshalJSON(data []byte) error {
 	}
 	*p = auditPage{rawItems: list.Items}
 	p.SetGroupVersionKind(list.GroupVersionKind())
-	p.SetResourceVersion(list.Metadata.ResourceVersion)
 	p.SetContinue(list.Metadata.Continue)
 	p.SetRemainingItemCount(list.Metadata.RemainingItemCount)
 	return nil
@@ -87,20 +86,19 @@ func (p *auditPage) UnmarshalJSON(data []byte) error {
 const spoolMarker byte = 0x1e
 
 // Check exclusions before writing any resource to disk. When configured,
-// decode only the identity fields needed by the process excluder. Report
-// how many objects remain to be reviewed.
-func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page *auditPage) (written int, err error) {
+// decode only the identity fields needed by the process excluder.
+func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page *auditPage) (err error) {
 	if page.itemCount() == 0 {
-		return 0, nil
+		return nil
 	}
 	file, err := os.OpenFile(path.Join(directory, auditObjectsFile), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304
 	if err != nil {
-		return 0, err
+		return err
 	}
 	defer func() { err = errors.Join(err, file.Close()) }()
 	w := bufio.NewWriterSize(file, 32<<10)
 	if err := w.WriteByte(spoolMarker); err != nil {
-		return 0, err
+		return err
 	}
 	excluded := am.processExcluder != nil && am.processExcluder.HasExclusions(process.Audit)
 	for i := range page.itemCount() {
@@ -108,13 +106,13 @@ func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page
 		if len(page.Items) != 0 {
 			raw, err = page.Items[i].MarshalJSON()
 			if err != nil {
-				return 0, err
+				return err
 			}
 		} else {
 			raw = page.rawItems[i]
 		}
 		if len(raw) == 0 {
-			return 0, errors.New("empty audit spool item")
+			return errors.New("empty audit spool item")
 		}
 		if excluded {
 			var id struct {
@@ -125,7 +123,7 @@ func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page
 				} `json:"metadata"`
 			}
 			if err := kjson.Unmarshal(raw, &id); err != nil {
-				return 0, err
+				return err
 			}
 			obj := &metav1.PartialObjectMetadata{TypeMeta: id.TypeMeta, ObjectMeta: metav1.ObjectMeta{Name: id.Metadata.Name, Namespace: id.Metadata.Namespace}}
 			if obj.Kind == "" && obj.APIVersion == "" {
@@ -133,24 +131,23 @@ func (am *Manager) writePage(directory string, gvk schema.GroupVersionKind, page
 			}
 			skip, err := am.processExcluder.IsNamespaceExcluded(process.Audit, obj)
 			if err != nil {
-				return 0, fmt.Errorf("checking excluded namespace: %w", err)
+				return fmt.Errorf("checking excluded namespace: %w", err)
 			}
 			if skip {
 				continue
 			}
 		}
 		if _, err := w.Write(binary.AppendUvarint(w.AvailableBuffer(), uint64(len(raw)))); err != nil {
-			return 0, err
+			return err
 		}
 		if _, err := w.Write(raw); err != nil {
-			return 0, err
+			return err
 		}
-		written++
 	}
 	if err := w.WriteByte(0); err != nil {
-		return 0, err
+		return err
 	}
-	return written, w.Flush()
+	return w.Flush()
 }
 
 // Read one item per worker at a time, including when the chunk size is unlimited.

@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/open-policy-agent/gatekeeper/v3/apis"
+	configv1alpha1 "github.com/open-policy-agent/gatekeeper/v3/apis/config/v1alpha1"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/config/process"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/expansion"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/fakes"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/wildcard"
 	"github.com/open-policy-agent/gatekeeper/v3/test/testutils"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -47,21 +49,18 @@ var widgetGVK = schema.GroupVersionKind{Group: "audit.example.com", Version: "v1
 // under test. Bytes are those actually read from the response bodies.
 type apiCalls struct {
 	http.RoundTripper
-	pages, probes, watches, bytes, identity atomic.Int64
-	openWatches                             atomic.Int64
-	fail                                    atomic.Pointer[func(*http.Request) bool]
+	pages, probes, watches, bytes atomic.Int64
 }
 
-type apiCallTotals struct{ pages, probes, watches, bytes, identity int64 }
+type apiCallTotals struct{ pages, probes, watches, bytes int64 }
 
 func (c *apiCalls) take() apiCallTotals {
-	return apiCallTotals{c.pages.Swap(0), c.probes.Swap(0), c.watches.Swap(0), c.bytes.Swap(0), c.identity.Swap(0)}
+	return apiCallTotals{c.pages.Swap(0), c.probes.Swap(0), c.watches.Swap(0), c.bytes.Swap(0)}
 }
 
 type countedBody struct {
 	io.ReadCloser
-	read  *atomic.Int64
-	close func()
+	read *atomic.Int64
 }
 
 func (b *countedBody) Read(p []byte) (int, error) {
@@ -70,30 +69,11 @@ func (b *countedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (b *countedBody) Close() error {
-	b.close()
-	return b.ReadCloser.Close()
-}
-
 func (c *apiCalls) RoundTrip(req *http.Request) (*http.Response, error) {
 	collection := req.Method == http.MethodGet &&
 		(strings.HasSuffix(req.URL.Path, "/configmaps") || strings.HasSuffix(req.URL.Path, "/widgets"))
 	if !collection {
-		if req.Method == http.MethodGet && (strings.Contains(req.URL.Path, "/apiservices/") ||
-			strings.Contains(req.URL.Path, "/customresourcedefinitions/") ||
-			strings.HasSuffix(req.URL.Path, "/namespaces/kube-system/leases") ||
-			strings.HasSuffix(req.URL.Path, "/namespaces/kube-system/pods")) {
-			c.identity.Add(1)
-		}
 		return c.RoundTripper.RoundTrip(req)
-	}
-	if fail := c.fail.Load(); fail != nil && (*fail)(req) {
-		return &http.Response{
-			StatusCode: http.StatusForbidden,
-			Header:     http.Header{"Content-Type": []string{"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(`{"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","code":403}`)),
-			Request:    req,
-		}, nil
 	}
 	query := req.URL.Query()
 	watching := query.Get("watch") == "true"
@@ -109,12 +89,7 @@ func (c *apiCalls) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	closed := sync.OnceFunc(func() {})
-	if watching {
-		c.openWatches.Add(1)
-		closed = sync.OnceFunc(func() { c.openWatches.Add(-1) })
-	}
-	resp.Body = &countedBody{resp.Body, &c.bytes, closed}
+	resp.Body = &countedBody{resp.Body, &c.bytes}
 	return resp, nil
 }
 
@@ -154,21 +129,6 @@ func newStaticKindsFixture(t *testing.T, objects, payload, widgetPayload int) *s
 	ctx := context.Background()
 	apiClient, err := client.New(cfg, client.Options{Scheme: testScheme})
 	require.NoError(t, err)
-
-	// envtest runs one real API server as a child process. It publishes
-	// its Lease, but has no kubelet to create its mirror Pod.
-	leases := &unstructured.UnstructuredList{}
-	leases.SetGroupVersionKind(schema.GroupVersionKind{Group: "coordination.k8s.io", Version: "v1", Kind: "LeaseList"})
-	require.Eventually(t, func() bool {
-		return apiClient.List(ctx, leases, client.InNamespace(metav1.NamespaceSystem), client.MatchingLabels{"apiserver.kubernetes.io/identity": testAPIServerName}) == nil && len(leases.Items) == 1
-	}, 10*time.Second, 100*time.Millisecond)
-	host := leases.Items[0].GetLabels()[corev1.LabelHostname]
-	require.NotEmpty(t, host)
-	server := serverPod(host)
-	require.NoError(t, apiClient.Create(ctx, server))
-	server.Status.PodIP = "127.0.0.1"
-	server.Status.ContainerStatuses = serverStatus()
-	require.NoError(t, apiClient.Status().Update(ctx, server))
 
 	opa := testutils.SetupDataClient(t)
 	template := fakes.DenyAllRegoTemplate()
@@ -351,19 +311,103 @@ func TestAuditStaticKindLoad(t *testing.T) {
 		require.NoError(t, am.audit(f.ctx))
 		calls := f.calls.take()
 		require.Zero(t, f.totalViolations(t))
-		t.Logf("audit=%d objects=%d churn=%d seconds=%.2f list_pages=%d list_probes=%d watches=%d identity_reads=%d response_mib=%.2f audit_cpu_s=%.2f control_plane_cpu_s=%.2f",
-			round+1, objects, churn, time.Since(start).Seconds(), calls.pages, calls.probes, calls.watches, calls.identity,
+		t.Logf("audit=%d objects=%d churn=%d seconds=%.2f list_pages=%d list_probes=%d watches=%d response_mib=%.2f audit_cpu_s=%.2f control_plane_cpu_s=%.2f",
+			round+1, objects, churn, time.Since(start).Seconds(), calls.pages, calls.probes, calls.watches,
 			float64(calls.bytes)/(1<<20), procCPU(false)-own, procCPU(true)-server)
 	}
 }
 
-func serverPod(host string) *corev1.Pod {
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "kube-apiserver-" + host, Namespace: metav1.NamespaceSystem, Labels: map[string]string{"component": testAPIServerName}},
-		Spec:       corev1.PodSpec{NodeName: host, Containers: []corev1.Container{{Name: testAPIServerName, Image: "test", Command: []string{testAPIServerName}}}},
-	}
-}
+func TestAuditRechecksListedContent(t *testing.T) {
+	const objects = 600
+	f := newStaticKindsFixture(t, objects, 512, 512)
+	am, err := New(f.mgr, f.deps)
+	require.NoError(t, err)
 
-func serverStatus() []corev1.ContainerStatus {
-	return []corev1.ContainerStatus{{Name: testAPIServerName, Image: "test", ImageID: "test-image", Ready: true}}
+	lastAudit := ""
+	scan := func(violations int64) {
+		t.Helper()
+		f.calls.take()
+		require.NoError(t, am.audit(f.ctx))
+		calls := f.calls.take()
+		require.Equal(t, int64(4), calls.pages)
+		require.Zero(t, calls.watches)
+		require.Zero(t, calls.probes)
+		require.NotNil(t, am.passes)
+		require.Equal(t, violations, f.totalViolations(t))
+		u := f.constraint.DeepCopy()
+		require.NoError(t, f.client.Get(f.ctx, client.ObjectKeyFromObject(u), u))
+		timestamp, _, _ := unstructured.NestedString(u.Object, "status", "auditTimestamp")
+		require.NotEqual(t, lastAudit, timestamp, "status was not published")
+		lastAudit = timestamp
+	}
+	label := func(obj client.Object, key, value string) {
+		t.Helper()
+		patch := `{"metadata":{"labels":{"` + key + `":null}}}`
+		if value != "" {
+			patch = `{"metadata":{"labels":{"` + key + `":"` + value + `"}}}`
+		}
+		require.NoError(t, f.client.Patch(f.ctx, obj, client.RawPatch("application/merge-patch+json", []byte(patch))))
+	}
+	configMap := func(name, namespace string) *corev1.ConfigMap {
+		return &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	}
+
+	scan(0)
+	scan(0)
+	require.GreaterOrEqual(t, am.passes.hits, 2*objects)
+
+	// A change that violates the policy, then a fix and a deletion.
+	label(configMap("cm-1", staticTenant), "bad", "yes")
+	scan(1)
+	label(configMap("cm-1", staticTenant), "bad", "")
+	require.NoError(t, f.client.Delete(f.ctx, configMap("cm-2", staticTenant)))
+	scan(0)
+
+	// A policy change discards every earlier result.
+	other := fakes.DenyAllRegoTemplate()
+	other.Name = "auditother"
+	other.Spec.CRD.Spec.Names.Kind = "AuditOther"
+	_, err = f.deps.Client.AddTemplate(f.ctx, other)
+	require.NoError(t, err)
+	scan(0)
+
+	// A namespace is an input to every review of its objects.
+	tenant := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: staticTenant}}
+	label(tenant, "blocked", "yes")
+	scan(2*objects - 1)
+	label(tenant, "blocked", "")
+	scan(0)
+
+	// An excluded object was never reviewed. It must be once it is included.
+	const hidden = "hidden"
+	require.NoError(t, f.client.Create(f.ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: hidden}}))
+	excluder := process.New()
+	excluder.Add([]configv1alpha1.MatchEntry{{Processes: []string{"audit"}, ExcludedNamespaces: []wildcard.Wildcard{hidden}}})
+	f.deps.ProcessExcluder.Replace(excluder)
+	scan(0)
+	bad := configMap("bad", hidden)
+	bad.Labels = map[string]string{"bad": "yes"}
+	require.NoError(t, f.client.Create(f.ctx, bad))
+	scan(0)
+	scan(0)
+	f.deps.ProcessExcluder.Replace(process.New())
+	scan(1)
+
+	// A new schema default changes what the API server returns for stored
+	// objects without changing any of them.
+	crd := &apiextensionsv1.CustomResourceDefinition{}
+	require.NoError(t, f.client.Get(f.ctx, client.ObjectKey{Name: "widgets." + widgetGVK.Group}, crd))
+	spec := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"]
+	spec.Properties["mode"] = apiextensionsv1.JSONSchemaProps{Type: "string", Default: &apiextensionsv1.JSON{Raw: []byte(`"bad"`)}}
+	require.NoError(t, f.client.Update(f.ctx, crd))
+	require.Eventually(t, func() bool {
+		widget := staticWidget("widget-0", staticTenant)
+		if err := f.client.Get(f.ctx, client.ObjectKeyFromObject(widget), widget); err != nil {
+			return false
+		}
+		mode, _, _ := unstructured.NestedString(widget.Object, "spec", "mode")
+		return mode == "bad"
+	}, 10*time.Second, 50*time.Millisecond, "schema default did not take effect")
+
+	scan(1 + objects)
 }

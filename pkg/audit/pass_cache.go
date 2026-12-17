@@ -35,27 +35,20 @@ type passEntry struct {
 }
 
 type passCache struct {
-	revision         uint64
-	mu               sync.Mutex
-	passes           map[passKey]passEntry
-	kinds            map[schema.GroupVersionKind]*kindPass
-	hits             int
-	unchanged        int
-	bookmarkCooldown int
-	hasBatches       bool
+	revision   uint64
+	mu         sync.Mutex
+	passes     map[passKey]passEntry
+	hits       int
+	hasBatches bool
 }
 
-func (p *passCache) record(gvk schema.GroupVersionKind, key passKey, entry passEntry, hits int) {
+func (p *passCache) record(key passKey, entry passEntry, hits int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.hits += hits
 	if len(p.passes) < maxCachedPasses {
 		p.passes[key] = entry
 		p.hasBatches = p.hasBatches || entry.count > 1
-		if kind := p.kinds[gvk]; kind != nil {
-			kind.keys = append(kind.keys, key)
-			kind.objects += entry.count
-		}
 	}
 }
 
@@ -86,10 +79,6 @@ func objectDigest(gvk schema.GroupVersionKind, domain byte, raw []byte) passKey 
 }
 
 type recordPass func(passKey, passEntry, int)
-
-func (p *passCache) recorder(gvk schema.GroupVersionKind) recordPass {
-	return func(key passKey, entry passEntry, hits int) { p.record(gvk, key, entry, hits) }
-}
 
 func (r *reviewRun) reuse(ctx context.Context, am *Manager, gvk schema.GroupVersionKind, key passKey, record recordPass) (reviewOutcome, bool) {
 	if r.previous == nil {
@@ -129,13 +118,12 @@ func (am *Manager) reviewFile(ctx context.Context, run *reviewRun, gvk schema.Gr
 		return err
 	}
 	defer f.Close()
-	store := run.next.recorder(gvk)
 	if run.previous != nil && run.previous.hasBatches {
 		h := passHash(gvk, batchInput)
 		if _, err := io.Copy(h, f); err != nil {
 			return err
 		}
-		if result, ok := run.reuse(ctx, am, gvk, digest(h), store); ok {
+		if result, ok := run.reuse(ctx, am, gvk, digest(h), run.next.record); ok {
 			emit(result)
 			return ctx.Err()
 		}
@@ -157,7 +145,7 @@ func (am *Manager) reviewFile(ctx context.Context, run *reviewRun, gvk schema.Gr
 	record := func(key passKey, entry passEntry, reused int) {
 		if len(passes) == defaultListLimit {
 			uniform = false
-			store(key, entry, reused)
+			run.next.record(key, entry, reused)
 			return
 		}
 		if len(passes) > 0 && passes[0].stamp != entry.stamp {
@@ -175,10 +163,10 @@ func (am *Manager) reviewFile(ctx context.Context, run *reviewRun, gvk schema.Gr
 		return err
 	}
 	if uniform && count > 1 && count == len(passes) {
-		store(digest(h), passEntry{passes[0].stamp, count}, hits)
+		run.next.record(digest(h), passEntry{passes[0].stamp, count}, hits)
 	} else {
 		for _, p := range passes {
-			store(p.key, passEntry{p.stamp, 1}, p.hits)
+			run.next.record(p.key, passEntry{p.stamp, 1}, p.hits)
 		}
 	}
 	return nil
