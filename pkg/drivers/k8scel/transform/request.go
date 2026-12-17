@@ -1,7 +1,6 @@
 package transform
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -15,7 +14,19 @@ import (
 )
 
 func RequestToVersionedAttributes(request *admissionv1.AdmissionRequest) (*admission.VersionedAttributes, error) {
-	wrapped, err := NewWrapper(request)
+	return RequestToVersionedAttributesWithObject(request, nil)
+}
+
+// RequestToVersionedAttributesWithObject reuses a predecoded request object
+// when available. OldObject and Options are always decoded from the request.
+func RequestToVersionedAttributesWithObject(request *admissionv1.AdmissionRequest, obj *unstructured.Unstructured) (*admission.VersionedAttributes, error) {
+	return RequestToVersionedAttributesWithObjects(request, obj, nil)
+}
+
+// RequestToVersionedAttributesWithObjects borrows objects decoded during
+// matching. Missing inputs are decoded from the original request.
+func RequestToVersionedAttributesWithObjects(request *admissionv1.AdmissionRequest, obj, old *unstructured.Unstructured) (*admission.VersionedAttributes, error) {
+	wrapped, err := newWrapper(request, obj, old)
 	if err != nil {
 		return nil, err
 	}
@@ -36,31 +47,35 @@ type RequestWrapper struct {
 }
 
 func NewWrapper(req *admissionv1.AdmissionRequest) (*RequestWrapper, error) {
-	var object runtime.Object
-	if len(req.Object.Raw) != 0 {
-		object = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.Object.Raw, object); err != nil {
-			return nil, fmt.Errorf("%w: could not unmarshal object", err)
-		}
-	}
+	return newWrapper(req, nil, nil)
+}
 
-	var oldObject runtime.Object
-	if len(req.OldObject.Raw) != 0 {
-		oldObject = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.OldObject.Raw, oldObject); err != nil {
-			return nil, fmt.Errorf("%w: could not unmarshal old object", err)
-		}
+func decodeObject(obj *unstructured.Unstructured, raw []byte) (runtime.Object, error) {
+	if obj != nil {
+		return obj, nil
 	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	decoded := &unstructured.Unstructured{}
+	if err := decoded.UnmarshalJSON(raw); err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
 
-	// this may be unnecessary, since GetOptions() may not be used by downstream
-	// code, but is better than doing this lazily and needing to panic if GetOptions()
-	// fails.
-	var options runtime.Object
-	if len(req.Options.Raw) != 0 {
-		options = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.Options.Raw, options); err != nil {
-			return nil, fmt.Errorf("%w: could not unmarshal options", err)
-		}
+func newWrapper(req *admissionv1.AdmissionRequest, obj, old *unstructured.Unstructured) (*RequestWrapper, error) {
+	object, err := decodeObject(obj, req.Object.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not unmarshal object", err)
+	}
+	oldObject, err := decodeObject(old, req.OldObject.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not unmarshal old object", err)
+	}
+	options, err := decodeObject(nil, req.Options.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not unmarshal options", err)
 	}
 	return &RequestWrapper{
 		ar:               req,

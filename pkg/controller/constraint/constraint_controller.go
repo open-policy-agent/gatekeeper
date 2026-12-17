@@ -456,10 +456,9 @@ func (r *ReconcileConstraint) Reconcile(ctx context.Context, request reconcile.R
 		r.reporter.DeleteVAPStatus(types.NamespacedName{Name: transform.GetConstraintVAPName(instance.GetKind(), instance.GetName())})
 		r.reporter.DeleteVAPBStatus(types.NamespacedName{Name: transform.GetVAPBindingName(instance.GetKind(), instance.GetName())})
 		r.reporter.DeleteVAPBStatus(types.NamespacedName{Name: transform.LegacyVAPBindingName(instance.GetName())})
+		// Retry before clearing status. A driver may have removed only part of its data.
 		if _, err := r.cfClient.RemoveConstraint(ctx, instance); err != nil {
-			if errors.Is(err, constraintclient.ErrMissingConstraint) {
-				return reconcile.Result{}, err
-			}
+			return reconcile.Result{}, err
 		}
 		logRemoval(r.log, instance, enforcementAction)
 

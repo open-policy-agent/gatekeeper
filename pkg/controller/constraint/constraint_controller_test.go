@@ -2160,6 +2160,63 @@ func TestDeleteConstraintResourcesPreservesReplacement(t *testing.T) {
 	}
 }
 
+type removalErrorDriver struct {
+	*regodriver.Driver
+	err error
+}
+
+func (d *removalErrorDriver) RemoveConstraint(ctx context.Context, obj *unstructured.Unstructured) error {
+	if err := d.Driver.RemoveConstraint(ctx, obj); err != nil {
+		return err
+	}
+	return d.err
+}
+
+func TestReconcileRetriesFailedConstraintRemoval(t *testing.T) {
+	configureVAP(t, vapTestConfig{apiEnabled: ptr.To(false)})
+	ctx := t.Context()
+	instance := makeUnitConstraint()
+	ct := makeTemplateWithRegoEngine()
+	ct.Spec.CRD.Spec.Names.Kind = instance.GetKind()
+	ct.Spec.Targets[0].Target = target.Name
+	r, reader, writer, request := newConstraintUnitReconciler(t, ct, instance)
+
+	base, err := regodriver.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	driver := &removalErrorDriver{Driver: base, err: errors.New("partial removal")}
+	r.cfClient, err = constraintclient.NewClient(
+		constraintclient.Targets(&target.K8sValidationTarget{}),
+		constraintclient.Driver(driver),
+		constraintclient.EnforcementPoints(util.AuditEnforcementPoint),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cfClient.AddTemplate(ctx, ct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.cfClient.AddConstraint(ctx, instance); err != nil {
+		t.Fatal(err)
+	}
+	delete(reader.objects, client.ObjectKeyFromObject(instance))
+	if _, err := r.Reconcile(ctx, request); !errors.Is(err, driver.err) {
+		t.Fatalf("expected removal error for retry, got %v", err)
+	}
+	if len(writer.deletedObjects) != 0 || r.cfClient.PolicyState().Ready {
+		t.Fatal("failed removal finalized deletion or allowed audit reuse")
+	}
+
+	driver.err = nil
+	if _, err := r.Reconcile(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.deletedObjects) != 1 || !r.cfClient.PolicyState().Ready {
+		t.Fatal("successful retry did not complete deletion and restore readiness")
+	}
+}
+
 func TestReconcileDeletedConstraintCleansChildrenWithoutTemplateEligibility(t *testing.T) {
 	for _, mode := range []VAPGenerationMode{VAPGenerationModeTemplate, VAPGenerationModeConstraint} {
 		for _, version := range []string{vapAPIVersionV1, vapAPIVersionV1Beta1} {

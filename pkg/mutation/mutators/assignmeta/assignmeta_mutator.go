@@ -55,6 +55,12 @@ type Mutator struct {
 // Mutator implements mutator.
 var _ types.Mutator = &Mutator{}
 
+// MatchesKind lets callers rule out an AssignMetadata before fetching its
+// namespace. AssignMetadata has match.kinds but no applyTo schema bindings.
+func (m *Mutator) MatchesKind(gvk runtimeschema.GroupVersionKind) bool {
+	return match.KindsMatch(m.assignMetadata.Spec.Match.Kinds, gvk)
+}
+
 func (m *Mutator) Matches(mutable *types.Mutable) (bool, error) {
 	target := &match.Matchable{
 		Object:    mutable.Object,

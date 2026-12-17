@@ -307,3 +307,24 @@ func getClient(s string, ca *x509.Certificate, caPrivKey *rsa.PrivateKey, certPo
 
 	return
 }
+
+func TestPayloadKind(t *testing.T) {
+	for _, raw := range []string{
+		`{"kind":"Pod","kind":null,"apiVersion":"v1"}`,
+		`{"kind":"Pod","ki\u006ed":"Namespace","apiVersion":"v1"}`,
+		`{"kind":"Pod","apiVersion":"v1","spec":{"value":1e400}}`,
+		`{"kind":"Pod","apiVersion":"v1","n":` + strings.Repeat("9", 309) + "}",
+		`{"kind":"Pod","apiVersion":"v1","n":[}`,
+		`{"kind":"Pod","apiVersion":"v1","apiVersion":null}`,
+		`{"kind":"Pod","apiVersion":"a/b/c"}`,
+		"null", "",
+	} {
+		if gvk, ok := payloadKind([]byte(raw)); ok {
+			t.Errorf("expected full decoding for %q, got %v", raw, gvk)
+		}
+	}
+	gvk, ok := payloadKind([]byte(`{"kind":"Scale","apiVersion":"autoscaling/v1","spec":{"replicas":2}}`))
+	if !ok || gvk.Group != "autoscaling" || gvk.Version != "v1" || gvk.Kind != "Scale" {
+		t.Fatalf("unexpected kind %v", gvk)
+	}
+}
