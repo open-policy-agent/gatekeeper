@@ -15,7 +15,7 @@ require (
 	github.com/google/uuid v1.6.0
 	github.com/onsi/gomega v1.44.0
 	github.com/open-policy-agent/cert-controller v0.16.1-0.20261117234107-32045c478dc2
-	github.com/open-policy-agent/frameworks/constraint v0.0.0-20261217055702-0c56c8b51039
+	github.com/open-policy-agent/frameworks/constraint v0.0.0-20261217145202-d6bc7bfc739d
 	github.com/open-policy-agent/opa v1.23.0
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0

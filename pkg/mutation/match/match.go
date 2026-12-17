@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/wildcard"
 	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -218,13 +219,7 @@ func excludedNamespacesMatch(match *Match, target *Matchable) (bool, error) {
 		return true, nil
 	}
 
-	for _, n := range match.ExcludedNamespaces {
-		if n.Matches(namespace) {
-			return false, nil
-		}
-	}
-
-	return true, nil
+	return !matchesNamespaceName(match.ExcludedNamespaces, namespace), nil
 }
 
 func namespacesMatch(match *Match, target *Matchable) (bool, error) {
@@ -249,13 +244,25 @@ func namespacesMatch(match *Match, target *Matchable) (bool, error) {
 		return true, nil
 	}
 
-	for _, n := range match.Namespaces {
-		if n.Matches(namespace) {
-			return true, nil
+	return matchesNamespaceName(match.Namespaces, namespace), nil
+}
+
+func matchesNamespaceName(patterns []wildcard.Wildcard, name string) bool {
+	for _, pattern := range patterns {
+		if pattern.Matches(name) {
+			return true
 		}
 	}
+	return false
+}
 
-	return false, nil
+// MatchesNamespace checks only namespace criteria for a non-Namespace
+// object whose explicit namespace is known. All other criteria must still
+// be evaluated by Matches.
+func (m *CompiledMatch) MatchesNamespace(ns *corev1.Namespace) bool {
+	return (len(m.match.Namespaces) == 0 || matchesNamespaceName(m.match.Namespaces, ns.Name)) &&
+		!matchesNamespaceName(m.match.ExcludedNamespaces, ns.Name) &&
+		(!m.hasNamespaceSelector || m.namespaceSelector.Matches(labels.Set(ns.Labels)))
 }
 
 func kindsMatch(match *Match, target *Matchable) (bool, error) {
