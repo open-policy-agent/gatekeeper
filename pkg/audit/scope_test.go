@@ -66,7 +66,7 @@ func TestAutomaticScopeFallback(t *testing.T) {
 violation[{"msg":"time"}] { time.now_ns() == 0 }`}
 	_, err = am.opa.AddTemplate(t.Context(), template)
 	require.NoError(t, err)
-	require.True(t, am.automaticScope(t.Context())(secret), "a stable revision is required")
+	require.False(t, am.automaticScope(t.Context())(secret), "time-dependent evaluation does not change kind selectors")
 
 	am.opa = auditClientWithoutAuditEnforcementPoint(t)
 	require.True(t, am.automaticScope(t.Context())(secret), "unsupported audit inspection must not narrow scope")

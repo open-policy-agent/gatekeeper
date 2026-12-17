@@ -2,6 +2,7 @@ package target
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/core/constraints"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/match"
@@ -125,4 +126,46 @@ func (g *gkReview) getNamespace(cache *nsCache) *corev1.Namespace {
 		}
 	})
 	return g.cachedNamespace
+}
+
+// ReviewKey uses the same payloads as Match. The request kind can differ
+// from the resource kind, especially for subresources. Ambiguous inputs
+// must still reach the matcher for both old-object matching and errors.
+func (*K8sValidationTarget) ReviewKey(review any) string {
+	g, ok := review.(*gkReview)
+	if !ok {
+		return ""
+	}
+	obj, old, _, err := gkReviewToObject(g)
+	if err != nil {
+		return ""
+	}
+	if obj == nil {
+		obj = old
+	}
+	if obj == nil {
+		return ""
+	}
+	kind := obj.GroupVersionKind().Kind
+	if old != nil && old.GroupVersionKind().Kind != kind {
+		return ""
+	}
+	return kind
+}
+
+// MatcherKeys indexes only exact kinds. The matcher still checks the
+// group and all other selectors on every candidate.
+func (*K8sValidationTarget) MatcherKeys(matcher constraints.Matcher) []string {
+	m, ok := matcher.(*Matcher)
+	if !ok || m.match == nil {
+		return nil
+	}
+	var keys []string
+	for _, selector := range m.match.Kinds {
+		if len(selector.Kinds) == 0 || slices.Contains(selector.Kinds, match.Wildcard) {
+			return nil
+		}
+		keys = append(keys, selector.Kinds...)
+	}
+	return keys
 }

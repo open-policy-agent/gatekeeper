@@ -49,6 +49,7 @@ type reviewRun struct {
 	namespaces     map[string]*namespaceEntry
 	revision       uint64
 	previous, next *passCache
+	allCacheable   bool
 
 	// Shared by the listers that check kinds for changes.
 	probes           client.WithWatch
@@ -68,11 +69,12 @@ type namespaceEntry struct {
 func (am *Manager) newReviewRun() *reviewRun {
 	r := &reviewRun{namespaces: map[string]*namespaceEntry{"": {review: am.namespaceReview(nil)}}}
 	if am.opa != nil {
-		rev, cacheable := am.opa.CacheablePolicyRevision()
-		r.revision = rev
-		if cacheable && !*logStatsAudit {
-			r.next = &passCache{revision: rev, passes: make(map[passKey]passEntry), kinds: make(map[schema.GroupVersionKind]*kindPass)}
-			if am.passes != nil && am.passes.revision == rev {
+		state := am.opa.PolicyState()
+		r.revision = state.Revision
+		r.allCacheable = state.AllCacheable
+		if state.Ready && !*logStatsAudit {
+			r.next = &passCache{revision: state.Revision, passes: make(map[passKey]passEntry), kinds: make(map[schema.GroupVersionKind]*kindPass)}
+			if am.passes != nil && am.passes.revision == state.Revision {
 				r.previous = am.passes
 			}
 		}

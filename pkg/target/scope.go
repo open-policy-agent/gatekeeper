@@ -31,11 +31,11 @@ func InspectKindScope(ctx context.Context, client *constraintclient.Client, enfo
 	if client == nil {
 		return nil
 	}
-	revision, ok := client.CacheablePolicyRevision()
-	if !ok {
+	state := client.PolicyState()
+	if !state.Ready {
 		return nil
 	}
-	query := kindScopeQuery{KindScope: KindScope{client: client, revision: revision}}
+	query := kindScopeQuery{KindScope: KindScope{client: client, revision: state.Revision}}
 	responses, err := client.Review(ctx, &query, reviews.EnforcementPoint(enforcementPoint))
 	if err != nil || !query.handled || len(responses.ByTarget) != 1 || !query.IsCurrent(client) {
 		return nil

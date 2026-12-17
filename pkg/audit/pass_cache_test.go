@@ -105,3 +105,50 @@ func TestWatchedSnapshotPassReuse(t *testing.T) {
 	require.NoError(t, err)
 	scan(1, 0)
 }
+
+func TestMixedPolicyPassReuse(t *testing.T) {
+	am := passingManager(t)
+	am.client = fake.NewClientBuilder().WithObjects(&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "tenant", UID: "uid", ResourceVersion: "1"}}).Build()
+	template := fakes.DenyAllRegoTemplate()
+	template.Name = "dynamic"
+	template.Spec.CRD.Spec.Names.Kind = "Dynamic"
+	template.Spec.Targets[0].Code[0].Source.Value = map[string]any{"rego": `package example
+violation[{"msg": "clock"}] { time.now_ns() == 0 }`}
+	_, err := am.opa.AddTemplate(t.Context(), template)
+	require.NoError(t, err)
+	constraint := fakes.ConstraintFor("Dynamic")
+	constraint.Object["spec"] = map[string]any{"match": map[string]any{"name": "dynamic"}}
+	_, err = am.opa.AddConstraint(t.Context(), constraint)
+	require.NoError(t, err)
+
+	gvk := corev1.SchemeGroupVersion.WithKind("Pod")
+	dir := t.TempDir()
+	items := []unstructured.Unstructured{auditTestPod("stable", "tenant"), auditTestPod("dynamic", "tenant")}
+	require.NoError(t, am.writeUnstructuredList(dir, items))
+	scan := func(wantHits, wantPasses int) {
+		t.Helper()
+		run := am.newReviewRun()
+		require.False(t, run.allCacheable, "mixed policy sets must wait for LIST completion")
+		require.NotNil(t, run.next)
+		run.next.begin(gvk)
+		seen := 0
+		err := am.reviewFile(t.Context(), run, gvk, path.Join(dir, auditObjectsFile), func(r reviewOutcome) {
+			require.NoError(t, r.err)
+			require.Empty(t, r.results)
+			seen++
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2, seen)
+		require.Equal(t, wantPasses, run.next.kinds[gvk].objects)
+		require.False(t, run.next.hasBatches)
+		require.Equal(t, wantHits, run.next.hits)
+		require.NoError(t, am.finishReviewRun(run, true))
+	}
+	scan(0, 1)
+	scan(1, 1)
+	constraint.Object["spec"] = map[string]any{}
+	_, err = am.opa.AddConstraint(t.Context(), constraint)
+	require.NoError(t, err)
+	scan(0, 0)
+	scan(0, 0)
+}

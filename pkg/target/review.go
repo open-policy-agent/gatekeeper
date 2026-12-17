@@ -34,6 +34,10 @@ func NewAuditReview(obj *unstructured.Unstructured, raw []byte, ns *corev1.Names
 	return &AuditReview{object: obj, raw: raw, namespace: ns, source: source}
 }
 
+// DisableAuditCache prevents reuse when a matching policy depends on
+// changing data outside this object's review.
+func (a *AuditReview) DisableAuditCache() { a.uncacheable = true }
+
 // Cacheable reports whether any driver ruled out reusing this review's pass.
 // The caller must also check the policy revision and other audit inputs.
 func (a *AuditReview) Cacheable() bool { return !a.uncacheable }
@@ -91,7 +95,7 @@ func (g *gkReview) GetAuditObject() (*unstructured.Unstructured, *corev1.Namespa
 // DisableAuditCache marks this object's review as dependent on unstable inputs.
 func (g *gkReview) DisableAuditCache() {
 	if g.auditReview != nil {
-		g.auditReview.uncacheable = true
+		g.auditReview.DisableAuditCache()
 	}
 }
 

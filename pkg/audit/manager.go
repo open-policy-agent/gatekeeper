@@ -561,7 +561,7 @@ func (am *Manager) auditResources(
 		logger := am.log.V(logging.DebugLevel).WithValues("group", gvk.Group, "version", gvk.Version, "kind", gvk.Kind)
 		// Keep external calls and other non-reusable reviews behind a
 		// complete LIST, so a failed continuation can't initiate them.
-		if run.next == nil || am.expansionSystem.HasTemplatesForGVK(gvk) {
+		if run.next == nil || !run.allCacheable || am.expansionSystem.HasTemplatesForGVK(gvk) {
 			<-p.done
 		}
 		run.next.begin(gvk)
