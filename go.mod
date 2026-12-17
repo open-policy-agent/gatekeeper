@@ -157,4 +157,5 @@ require (
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
 )
 
-replace github.com/open-policy-agent/frameworks/constraint => github.com/sozercan/frameworks/constraint v0.0.0-20261217001309-795cc71f79a1
+// Remove this replacement once upstream includes the review APIs from https://github.com/sozercan/frameworks/pull/2.
+replace github.com/open-policy-agent/frameworks/constraint => github.com/sozercan/frameworks/constraint v0.0.0-20261217005047-652ecc051ff0
