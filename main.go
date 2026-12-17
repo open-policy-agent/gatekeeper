@@ -628,6 +628,14 @@ func setupControllers(ctx context.Context, mgr ctrl.Manager, tracker *readiness.
 		opts.WebhookConfigCache = webhookconfigcache.NewWebhookConfigCache()
 	}
 
+	if !controller.RemoteClusterEnabled() {
+		routes, err := webhook.SetupRouting(mgr, tracker, client, mutationSystem, expansionSystem)
+		if err != nil {
+			return err
+		}
+		opts.Routing = routes
+	}
+
 	if err := controller.AddToManager(mgr, &opts); err != nil {
 		setupLog.Error(err, "unable to register controllers with the manager")
 		return err
