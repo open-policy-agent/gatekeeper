@@ -158,4 +158,4 @@ require (
 )
 
 // Remove this replacement once upstream includes the review APIs from https://github.com/sozercan/frameworks/pull/2.
-replace github.com/open-policy-agent/frameworks/constraint => github.com/sozercan/frameworks/constraint v0.0.0-20261217005047-652ecc051ff0
+replace github.com/open-policy-agent/frameworks/constraint => github.com/sozercan/frameworks/constraint v0.0.0-20261217005959-b615f37a1f01
