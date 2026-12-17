@@ -7,6 +7,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/controller/config/process"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/expansion"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/target"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -119,4 +120,34 @@ func BenchmarkWebhookScope(b *testing.B) {
 			}
 		})
 	}
+}
+
+func TestWebhookKindNames(t *testing.T) {
+	h, _ := scopedWebhook(t, true)
+	kinds := func() []string {
+		return target.InspectKindScope(t.Context(), h.opa, util.WebhookEnforcementPoint).KindNames()
+	}
+	require.Equal(t, []string{}, kinds(), "VAP and audit scope leave no validation calls")
+	h, _ = scopedWebhook(t, false)
+	require.Equal(t, []string{scopePodKind}, kinds())
+	c := validRegoTemplateConstraint()
+	c.Object["spec"] = map[string]any{"enforcementAction": "deny"}
+	_, err := h.opa.AddConstraint(t.Context(), c)
+	require.NoError(t, err)
+	require.Nil(t, kinds(), "one unrestricted policy requires broad routing")
+}
+
+// The default configuration must not need even a reader for webhook routing.
+func TestRouteDisabledByDefault(t *testing.T) {
+	t.Setenv("POD_NAME", "webhook")
+	t.Setenv("POD_NAMESPACE", "system")
+	t.Setenv(validationRoutingEnv, "")
+	t.Setenv(mutationRoutingEnv, "")
+	routes, err := SetupRouting(nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.Nil(t, routes.Validation)
+	require.Nil(t, routes.Mutation)
+	release, err := routes.Mutation.BeforeChange(t.Context())
+	require.NoError(t, err)
+	release()
 }

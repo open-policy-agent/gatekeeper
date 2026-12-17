@@ -12,6 +12,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/mutators"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/readiness"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook/routing"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -23,7 +24,10 @@ import (
 // eventQueueSize is how many events to queue before blocking.
 const eventQueueSize = 1024
 
+func (a *Adder) InjectWebhookRouting(w routing.Webhooks) { a.route = w.Mutation }
+
 type Adder struct {
+	route          *routing.Registration
 	MutationSystem *mutation.System
 	Tracker        *readiness.Tracker
 	GetPod         func(context.Context) (*corev1.Pod, error)
@@ -85,6 +89,7 @@ func (a *Adder) Add(mgr manager.Manager) error {
 	reporter := ctrlmutators.NewStatsReporter()
 
 	assign := core.Adder{
+		Route:          a.route,
 		Tracker:        a.Tracker,
 		GetPod:         a.GetPod,
 		MutationSystem: a.MutationSystem,
@@ -110,6 +115,7 @@ func (a *Adder) Add(mgr manager.Manager) error {
 	}
 
 	modifySet := core.Adder{
+		Route:          a.route,
 		Tracker:        a.Tracker,
 		GetPod:         a.GetPod,
 		MutationSystem: a.MutationSystem,
@@ -135,6 +141,7 @@ func (a *Adder) Add(mgr manager.Manager) error {
 	}
 
 	assignImage := core.Adder{
+		Route:          a.route,
 		Tracker:        a.Tracker,
 		GetPod:         a.GetPod,
 		MutationSystem: a.MutationSystem,
@@ -160,6 +167,7 @@ func (a *Adder) Add(mgr manager.Manager) error {
 	}
 
 	assignMetadata := core.Adder{
+		Route:          a.route,
 		Tracker:        a.Tracker,
 		GetPod:         a.GetPod,
 		MutationSystem: a.MutationSystem,

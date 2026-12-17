@@ -36,6 +36,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/readiness"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/watch"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook/routing"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -103,6 +104,10 @@ type ConstraintTemplateEventInjector interface {
 	InjectConstraintTemplateEvent(constraintTemplateEvents chan event.GenericEvent)
 }
 
+type WebhookRoutingInjector interface {
+	InjectWebhookRouting(routing.Webhooks)
+}
+
 type WebhookConfigCacheInjector interface {
 	InjectWebhookConfigCache(webhookConfigCache *webhookconfigcache.WebhookConfigCache)
 }
@@ -116,6 +121,7 @@ var AddToManagerFuncs []func(manager.Manager) error
 
 // Dependencies are dependencies that can be injected into controllers.
 type Dependencies struct {
+	Routing            routing.Webhooks
 	CFClient           *constraintclient.Client
 	WatchManger        *watch.Manager
 	Tracker            *readiness.Tracker
@@ -279,6 +285,9 @@ func AddToManager(m manager.Manager, deps *Dependencies) error {
 
 	for _, a := range Injectors {
 		a.InjectTracker(deps.Tracker)
+		if a2, ok := a.(WebhookRoutingInjector); ok {
+			a2.InjectWebhookRouting(deps.Routing)
+		}
 
 		if a2, ok := a.(DataClientInjector); ok {
 			a2.InjectCFClient(deps.CFClient)
