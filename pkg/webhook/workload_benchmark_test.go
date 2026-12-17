@@ -289,11 +289,17 @@ func workloadReview(tb testing.TB, i int, kind metav1.GroupVersionKind, resource
 	return body
 }
 
-func workloadRequests(tb testing.TB, n int) []workloadRequest {
+func workloadRequests(tb testing.TB, n, extraLabels int) []workloadRequest {
 	tb.Helper()
 	requests := make([]workloadRequest, n)
 	for i := range requests {
 		kind, resource, object, privileged := workloadObject(i)
+		for j := range extraLabels {
+			key := fmt.Sprintf("example.org/label-%d", j)
+			if err := unstructured.SetNestedField(object, fmt.Sprintf("value-%d", j), "metadata", "labels", key); err != nil {
+				tb.Fatal(err)
+			}
+		}
 		requests[i] = workloadRequest{kind: kind.Kind, denied: privileged, mutate: workloadReview(tb, i, kind, resource, object)}
 		if kind.Kind == "Pod" || kind.Kind == "Service" {
 			if err := unstructured.SetNestedField(object, "phase1-mutated", "metadata", "labels", workloadMarker); err != nil {
@@ -335,11 +341,16 @@ func (f *workloadNamespaces) Get(ctx context.Context, key ctrlclient.ObjectKey, 
 
 func workloadWebhooks(tb testing.TB, cel bool) (mutate, validate http.Handler) {
 	tb.Helper()
+	return workloadWebhooksForClient(tb, workloadClient(tb, cel))
+}
+
+func workloadWebhooksForClient(tb testing.TB, client *constraintclient.Client) (mutate, validate http.Handler) {
+	tb.Helper()
 	system := workloadMutationSystem(tb)
 	base := webhookHandler{injectedConfig: &v1alpha1.Config{}, client: &workloadNamespaces{}, processExcluder: process.New()}
 	mutate = &admission.Webhook{Handler: &mutationHandler{webhookHandler: base, mutationSystem: system}}
 	validate = &admission.Webhook{Handler: &validationHandler{
-		opa:             workloadClient(tb, cel),
+		opa:             client,
 		mutationSystem:  system,
 		expansionSystem: expansion.NewSystem(system),
 		webhookHandler:  base,
@@ -364,7 +375,7 @@ func checkWorkloadValidation(tb testing.TB, request *workloadRequest, response *
 }
 
 func TestWorkloadAdmission(t *testing.T) {
-	requests := workloadRequests(t, 400)
+	requests := workloadRequests(t, 400, 0)
 	for _, engine := range []string{"rego", "cel"} {
 		t.Run(engine, func(t *testing.T) {
 			mutate, validate := workloadWebhooks(t, engine == "cel")
@@ -391,7 +402,7 @@ func TestWorkloadAdmission(t *testing.T) {
 // BenchmarkWorkloadAdmission measures Gatekeeper's share of one request:
 // decoding the AdmissionReview, the handler and encoding the response.
 func BenchmarkWorkloadAdmission(b *testing.B) {
-	requests := workloadRequests(b, 400)
+	requests := workloadRequests(b, 400, 0)
 	for _, engine := range []string{"rego", "cel"} {
 		mutate, validate := workloadWebhooks(b, engine == "cel")
 		b.Run("mutation/"+engine, func(b *testing.B) {
@@ -410,6 +421,62 @@ func BenchmarkWorkloadAdmission(b *testing.B) {
 				request := &requests[i%len(requests)]
 				i++
 				checkWorkloadValidation(b, request, serveReview(b, validate, request.validate))
+			}
+		})
+	}
+}
+
+// Add one exact label selector per sandbox and kind. Each request matches
+// one extra constraint, in addition to the two existing rules for its kind.
+func labelValidationWebhook(tb testing.TB, perKind int) http.Handler {
+	tb.Helper()
+	c := workloadClient(tb, false)
+	for j, rule := range workloadRules[:4] {
+		for i := range perKind {
+			// workloadObject cycles through the first four rules in reverse.
+			value := fmt.Sprintf("trial-%07d", 4*i+3-j)
+			u := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": "constraints.gatekeeper.sh/v1beta1",
+				"kind":       rule.kind,
+				"metadata":   map[string]any{"name": fmt.Sprintf("extra-%d-%d", j, i)},
+				"spec": map[string]any{"enforcementAction": "deny", "match": map[string]any{
+					"kinds":         []any{map[string]any{"apiGroups": []any{rule.group}, "kinds": []any{rule.match}}},
+					"labelSelector": map[string]any{"matchLabels": map[string]any{"sandbox": value}},
+				}},
+			}}
+			if _, err := c.AddConstraint(tb.Context(), u); err != nil {
+				tb.Fatal(err)
+			}
+		}
+	}
+	_, validate := workloadWebhooksForClient(tb, c)
+	return validate
+}
+
+func BenchmarkWorkloadLabelSelectors(b *testing.B) {
+	for _, tc := range []struct{ perKind, extraLabels int }{{250, 0}, {1000, 0}, {2000, 0}, {1000, 20}} {
+		b.Run(fmt.Sprintf("perKind=%d/extraLabels=%d", tc.perKind, tc.extraLabels), func(b *testing.B) {
+			reqs := workloadRequests(b, 400, tc.extraLabels)
+			validate := labelValidationWebhook(b, tc.perKind)
+			check := func(i int) {
+				req := &reqs[i]
+				resp := serveReview(b, validate, req.validate)
+				checkWorkloadValidation(b, req, resp)
+				if req.denied {
+					msg := resp.Result.Message
+					if !strings.Contains(msg, "[rule0]") || strings.Count(msg, "[extra-") != 1 || !strings.Contains(msg, fmt.Sprintf("[extra-0-%d]", i/4)) {
+						b.Fatalf("wrong denials for request %d: %s", i, msg)
+					}
+				}
+			}
+			for i := range reqs {
+				check(i)
+			}
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				check(i % len(reqs))
+				i++
 			}
 		})
 	}
