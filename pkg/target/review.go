@@ -62,9 +62,25 @@ type gkReview struct {
 }
 
 type parsedReviewObjects struct {
-	object    *unstructured.Unstructured
-	oldObject *unstructured.Unstructured
-	err       error
+	object, oldObject reviewObject
+	err               error
+}
+
+// reviewObject is a read-only view used only during matching. GetLabels
+// on Unstructured copies the map, so share that copy for this object
+// across the index and all selectors. Keep the two UPDATE versions separate.
+type reviewObject struct {
+	*unstructured.Unstructured
+	labelsOnce sync.Once
+	labels     map[string]string
+}
+
+func (o *reviewObject) GetLabels() map[string]string {
+	if o.Unstructured == nil {
+		return nil
+	}
+	o.labelsOnce.Do(func() { o.labels = o.Unstructured.GetLabels() })
+	return o.labels
 }
 
 func (g *gkReview) GetAdmissionRequest() *admissionv1.AdmissionRequest {

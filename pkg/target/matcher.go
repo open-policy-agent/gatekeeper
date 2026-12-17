@@ -37,22 +37,18 @@ func (m *Matcher) Match(review interface{}) (bool, error) {
 		return false, fmt.Errorf("%w: expect %T, got %T", ErrReviewFormat, &gkReview{}, review)
 	}
 
-	obj, oldObj, ns, err := gkReviewToObject(gkReq)
-	if err != nil {
-		return false, err
+	objects := gkReq.objects()
+	if objects.err != nil {
+		return false, objects.err
 	}
 
-	if ns == nil {
-		ns = gkReq.getNamespace(m.cache)
-	}
-
-	return matchAny(m, ns, gkReq.source, obj, oldObj)
+	return matchAny(m, gkReq.getNamespace(m.cache), gkReq.source, &objects.object, &objects.oldObject)
 }
 
-func matchAny(m *Matcher, ns *corev1.Namespace, source types.SourceType, objs ...*unstructured.Unstructured) (bool, error) {
+func matchAny(m *Matcher, ns *corev1.Namespace, source types.SourceType, objs ...*reviewObject) (bool, error) {
 	nilObj := 0
 	for _, obj := range objs {
-		if obj == nil || obj.Object == nil {
+		if obj.Unstructured == nil || obj.Object == nil {
 			nilObj++
 			continue
 		}
@@ -87,20 +83,23 @@ func matchAny(m *Matcher, ns *corev1.Namespace, source types.SourceType, objs ..
 }
 
 func gkReviewToObject(req *gkReview) (*unstructured.Unstructured, *unstructured.Unstructured, *corev1.Namespace, error) {
-	if req.auditReview != nil {
-		return req.auditReview.object, nil, req.namespace, nil
-	}
+	objects := req.objects()
+	return objects.object.Unstructured, objects.oldObject.Unstructured, req.namespace, objects.err
+}
 
+func (req *gkReview) objects() *parsedReviewObjects {
+	objects := &req.parsedObjects
 	req.parsedObjectsOnce.Do(func() {
-		req.parsedObjects.object, req.parsedObjects.err = unmarshalReviewObject("object", req.Object.Raw)
-		if req.parsedObjects.err != nil {
+		if req.auditReview != nil {
+			objects.object.Unstructured = req.auditReview.object
 			return
 		}
-
-		req.parsedObjects.oldObject, req.parsedObjects.err = unmarshalReviewObject("oldObject", req.OldObject.Raw)
+		objects.object.Unstructured, objects.err = unmarshalReviewObject("object", req.Object.Raw)
+		if objects.err == nil {
+			objects.oldObject.Unstructured, objects.err = unmarshalReviewObject("oldObject", req.OldObject.Raw)
+		}
 	})
-
-	return req.parsedObjects.object, req.parsedObjects.oldObject, req.namespace, req.parsedObjects.err
+	return objects
 }
 
 func unmarshalReviewObject(name string, raw []byte) (*unstructured.Unstructured, error) {

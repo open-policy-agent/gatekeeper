@@ -32,8 +32,8 @@ func TestMatcherMatchReusesParsedObjectsAcrossCalls(t *testing.T) {
 		t.Fatal("first Match() = false, want true")
 	}
 
-	firstObject := review.parsedObjects.object
-	firstOldObject := review.parsedObjects.oldObject
+	firstObject := review.parsedObjects.object.Unstructured
+	firstOldObject := review.parsedObjects.oldObject.Unstructured
 	if firstObject == nil {
 		t.Fatal("object was not cached")
 	}
@@ -55,10 +55,10 @@ func TestMatcherMatchReusesParsedObjectsAcrossCalls(t *testing.T) {
 	if !got {
 		t.Fatal("second Match() = false, want true")
 	}
-	if review.parsedObjects.object != firstObject {
+	if review.parsedObjects.object.Unstructured != firstObject {
 		t.Fatal("object cache was replaced between Match calls")
 	}
-	if review.parsedObjects.oldObject != firstOldObject {
+	if review.parsedObjects.oldObject.Unstructured != firstOldObject {
 		t.Fatal("oldObject cache was replaced between Match calls")
 	}
 }
@@ -128,10 +128,10 @@ func TestMatcherMatchDeleteUsesCachedOldObjectSemantics(t *testing.T) {
 	if !got {
 		t.Fatal("first Match() = false, want true")
 	}
-	if review.parsedObjects.object == nil {
+	if review.parsedObjects.object.Unstructured == nil {
 		t.Fatal("DELETE object was not parsed from oldObject")
 	}
-	if review.parsedObjects.oldObject == nil {
+	if review.parsedObjects.oldObject.Unstructured == nil {
 		t.Fatal("DELETE oldObject was not parsed")
 	}
 	if review.parsedObjects.object.GetName() != review.parsedObjects.oldObject.GetName() {
@@ -238,7 +238,7 @@ func matchWithoutParseCacheForBenchmark(m *Matcher, review *gkReview) (bool, err
 	if err != nil {
 		return false, err
 	}
-	return matchAny(m, ns, review.source, obj, oldObj)
+	return matchAny(m, ns, review.source, &reviewObject{Unstructured: obj}, &reviewObject{Unstructured: oldObj})
 }
 
 func gkReviewToObjectWithoutCacheForBenchmark(req *gkReview) (*unstructured.Unstructured, *unstructured.Unstructured, *corev1.Namespace, error) {
@@ -253,4 +253,24 @@ func gkReviewToObjectWithoutCacheForBenchmark(req *gkReview) (*unstructured.Unst
 	}
 
 	return obj, oldObj, req.namespace, nil
+}
+
+func TestReviewAttributesShareLabelCopies(t *testing.T) {
+	h := &K8sValidationTarget{}
+	g := &gkReview{AdmissionRequest: admissionv1.AdmissionRequest{
+		Object:    runtime.RawExtension{Raw: []byte(`{"kind":"Pod","metadata":{"labels":{"team":"new"}}}`)},
+		OldObject: runtime.RawExtension{Raw: []byte(`{"kind":"Pod","metadata":{"labels":{"team":"old"}}}`)},
+	}}
+	current, previous, ok := h.ReviewAttributes(g)
+	if !ok || current["team"] != "new" || previous["team"] != "old" {
+		t.Fatalf("unexpected attributes %v, %v, %t", current, previous, ok)
+	}
+	// The index and all subsequent matches read the same immutable maps.
+	if allocs := testing.AllocsPerRun(100, func() {
+		_, _, _ = h.ReviewAttributes(g)
+		_ = g.parsedObjects.object.GetLabels()
+		_ = g.parsedObjects.oldObject.GetLabels()
+	}); allocs != 0 {
+		t.Errorf("re-reading labels allocated %v times per review", allocs)
+	}
 }
