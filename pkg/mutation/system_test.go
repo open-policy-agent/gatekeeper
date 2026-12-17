@@ -1098,3 +1098,38 @@ func TestMutationCandidateIndexSkipsNonMatchingApplyTo(t *testing.T) {
 		t.Fatalf("nonmatching mutator MatchCount = %d, want 0", stored.MatchCount)
 	}
 }
+
+func TestWebhookKindNames(t *testing.T) {
+	s := NewSystem(SystemOpts{})
+	if names := s.KindNames(); names == nil || len(names) != 0 {
+		t.Fatalf("empty system got %v", names)
+	}
+	pod := &fakeMutator{MID: id("pod"), GVKs: []schema.GroupVersionKind{{Version: candidateTestVersionV1, Kind: candidateTestKindPod}}}
+	if err := s.Upsert(pod); err != nil {
+		t.Fatal(err)
+	}
+	meta := &unversioned.AssignMetadata{ObjectMeta: metav1.ObjectMeta{Name: "service-label"}, Spec: unversioned.AssignMetadataSpec{
+		Location:   "metadata.labels.example",
+		Match:      match.Match{Kinds: []match.Kinds{{APIGroups: []string{""}, Kinds: []string{"Service"}}}},
+		Parameters: unversioned.MetadataParameters{Assign: makeValue("test")},
+	}}
+	upsert := func() {
+		t.Helper()
+		m, err := assignmeta.MutatorForAssignMetadata(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Upsert(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upsert()
+	if diff := cmp.Diff([]string{candidateTestKindPod, "Service"}, s.KindNames()); diff != "" {
+		t.Fatal(diff)
+	}
+	meta.Spec.Match.Kinds = nil
+	upsert()
+	if got := s.KindNames(); got != nil {
+		t.Fatalf("wildcard metadata matched only %v", got)
+	}
+}

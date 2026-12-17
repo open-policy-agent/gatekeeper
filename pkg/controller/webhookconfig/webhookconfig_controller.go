@@ -256,13 +256,7 @@ func (r *ReconcileWebhookConfig) Reconcile(ctx context.Context, request reconcil
 			r.cache.RemoveConfig(request.Name)
 			configChanged = true
 		} else {
-			newConfig := webhookconfigcache.WebhookMatchingConfig{
-				NamespaceSelector: gatekeeperWebhook.NamespaceSelector,
-				ObjectSelector:    gatekeeperWebhook.ObjectSelector,
-				Rules:             gatekeeperWebhook.Rules,
-				MatchPolicy:       gatekeeperWebhook.MatchPolicy,
-				MatchConditions:   gatekeeperWebhook.MatchConditions,
-			}
+			newConfig := webhookconfigcache.ForPolicy(gatekeeperWebhook)
 
 			if r.cache.UpsertConfig(request.Name, newConfig) {
 				logger.Info("ValidatingWebhookConfiguration matching fields changed", "storedKey", request.Name)

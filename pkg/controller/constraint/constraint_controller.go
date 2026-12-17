@@ -41,6 +41,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/readiness"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/watch"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook/routing"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -133,6 +134,7 @@ var (
 )
 
 type Adder struct {
+	Route              *routing.Registration
 	CFClient           *constraintclient.Client
 	ConstraintsCache   *ConstraintsCache
 	WatchManager       *watch.Manager
@@ -173,6 +175,7 @@ func (a *Adder) Add(mgr manager.Manager) error {
 	}
 
 	r := newReconciler(mgr, a.CFClient, reporter, a.ConstraintsCache, a.Tracker)
+	r.route = a.Route
 	r.processExcluder = a.ProcessExcluder
 	r.webhookConfigCache = a.WebhookConfigCache
 	if a.GetPod != nil {
@@ -271,6 +274,7 @@ func (e *combinedStatusError) Unwrap() []error { return e.errs }
 
 // ReconcileConstraint reconciles an arbitrary constraint object described by Kind.
 type ReconcileConstraint struct {
+	route        *routing.Registration
 	reader       client.Reader
 	apiReader    client.Reader
 	writer       client.Writer
@@ -423,7 +427,7 @@ func (r *ReconcileConstraint) Reconcile(ctx context.Context, request reconcile.R
 				return reconcile.Result{}, r.reportErrorOnConstraintStatus(ctx, status, err, "could not validate enforcement actions")
 			}
 
-			if err := r.cacheConstraint(ctx, instance); err != nil {
+			if err := r.cacheConstraint(ctx, instance, c); err != nil {
 				r.constraintsCache.addConstraintKey(constraintKey, tags{
 					enforcementAction: enforcementAction,
 					status:            metrics.ErrorStatus,
@@ -593,7 +597,15 @@ func logRemoval(l logr.Logger, constraint *unstructured.Unstructured, enforcemen
 	)
 }
 
-func (r *ReconcileConstraint) cacheConstraint(ctx context.Context, instance *unstructured.Unstructured) error {
+func (r *ReconcileConstraint) cacheConstraint(ctx context.Context, instance, current *unstructured.Unstructured) error {
+	if current == nil || !reflect.DeepEqual(current.Object["spec"], instance.Object["spec"]) {
+		release, routeErr := r.route.BeforeChange(ctx)
+		if routeErr != nil {
+			return routeErr
+		}
+		defer release()
+	}
+
 	t := r.tracker.For(instance.GroupVersionKind())
 
 	obj := instance.DeepCopy()

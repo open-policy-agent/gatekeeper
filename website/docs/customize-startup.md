@@ -9,6 +9,28 @@ Gatekeeper's webhook servers undergo a bootstrapping period during which they ar
 
 The `--readiness-retries` flag defines the number of retry attempts allowed for an object (a Constraint, for example) to be successfully added to OPA.  The default is `0`.  A value of `-1` allows for infinite retries, blocking the webhook until all objects have been added to OPA.  This guarantees complete enforcement, but has the potential to indefinitely block the webhook from serving requests.
 
+## Automatic webhook routing (alpha)
+
+Gatekeeper can ask Kubernetes to skip webhook calls for kinds that no installed policy needs. Enable it separately for validation and mutation. For example, if every Constraint uses scoped enforcement actions for VAP and audit only, and only Pods and Services have mutators, ordinary workload creates go through the mutation webhook only for Pods and Services. Kubernetes continues to enforce the generated VAPs. Gatekeeper still audits resources and validates its own APIs.
+
+After **all** Gatekeeper components, including the VAP generator, have been upgraded, add these annotations using the existing Helm values. Omit either section to leave that webhook unchanged.
+
+```yaml
+validatingWebhookAnnotations:
+  gatekeeper.sh/webhook-routing: "automatic"
+mutatingWebhookAnnotations:
+  gatekeeper.sh/webhook-routing: "automatic"
+```
+
+Helm mirrors each opt-in into the controller manager Deployment. For manifest installs, set the corresponding controller manager environment variable (`GATEKEEPER_VALIDATING_WEBHOOK_ROUTING` or `GATEKEEPER_MUTATING_WEBHOOK_ROUTING`) to `automatic`, wait for the rollout, then set the same annotation on the webhook configuration. An opted-in pod needs permission to read and patch that configuration, including when restarting. Use a Service in Gatekeeper's namespace that selects only Gatekeeper webhook pods, with `matchPolicy: Exact` and no custom match conditions. Remote cluster mode and URL webhooks are unsupported.
+
+- Gatekeeper checks the kinds required by each webhook every 15 seconds. All pods selected by its Service must agree before Gatekeeper adds the `gatekeeper.sh/route-kinds` CEL match condition. The original rules, namespace selectors and failure policies stay in place. Generated VAPs inherit the original scope without the routing condition.
+- Validation includes ordinary Constraints even when they also generate VAPs. Only scoped actions that omit the webhook and the wildcard can exclude a Constraint. Mutation uses schema bindings and the kind selectors on AssignMetadata. A kind name covers every API group and version with that name. Subresources and operations other than CREATE and UPDATE keep their original routing.
+- Wildcards, uncertain scope and disagreement leave the affected webhook broad. Expansion templates, tracing, admission statistics and successful-request audit annotations also require broad validation. Webhook counters and logs cover only requests that reach Gatekeeper.
+- Before loading a changed policy that could widen scope, Gatekeeper removes the filter. A failed write delays activation and is retried. Kubernetes propagates webhook configuration changes asynchronously. A successful write does not confirm that every API server has observed it. Leave routing disabled if that delay is unacceptable.
+
+To disable routing, first remove the opt-in annotation directly from the live webhook configuration while the controllers are running. Before removing the Helm value or environment variable, revoking permissions or rolling back to an older release, check that the managed condition and the `gatekeeper.sh/webhook-routing-votes` annotation are gone from both webhook configurations. Older generators can copy the condition into VAPs and unintentionally narrow enforcement. Do not manage these two generated fields through GitOps or copy them to another installation.
+
 ## Enable profiling using `pprof`
 
 The `--enable-pprof` flag enables an HTTP server for profiling using the [pprof](https://pkg.go.dev/net/http/pprof) library. By default, it serves to `localhost:6060` but the port can be customized with the `--pprof-port` flag.

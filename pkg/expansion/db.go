@@ -14,6 +14,7 @@ type templateDB interface {
 	remove(*expansionunversioned.ExpansionTemplate)
 	templatesForGVK(gvk schema.GroupVersionKind) []*expansionunversioned.ExpansionTemplate
 	hasTemplatesForGVK(gvk schema.GroupVersionKind) bool
+	hasTemplates() bool
 	getConflicts() IDSet
 }
 
@@ -305,3 +306,5 @@ func applyToGVKs(template *expansionunversioned.ExpansionTemplate) []schema.Grou
 	}
 	return gvks
 }
+
+func (d *db) hasTemplates() bool { return len(d.store) != 0 }

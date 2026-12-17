@@ -413,3 +413,33 @@ func matchesErr(err error, mID types.ID, obj *unstructured.Unstructured) error {
 		obj.GetNamespace(),
 		getNameOrGenerateName(obj))
 }
+
+// KindNames returns candidate names for admission across all operations,
+// versions and groups. Unknown or wildcard bindings require broad routing.
+func (s *System) KindNames() []string {
+	s.mux.RLock()
+	defer s.mux.RUnlock()
+	idx := &s.candidateMutators
+	if idx.hasGVKChangingMutators() {
+		return nil
+	}
+	names := make([]string, 0, len(idx.byGVK))
+	for gvk := range idx.byGVK {
+		if gvk.Kind == "" || gvk.Kind == applyToWildcard {
+			return nil
+		}
+		names = append(names, gvk.Kind)
+	}
+	for _, id := range idx.unindexed.ids {
+		m, ok := s.mutatorsMap[id].(*assignmeta.Mutator)
+		if !ok {
+			return nil
+		}
+		kinds := m.KindNames()
+		if len(kinds) == 0 {
+			return nil
+		}
+		names = append(names, kinds...)
+	}
+	return names
+}

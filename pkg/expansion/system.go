@@ -313,3 +313,11 @@ func NewSystem(mutationSystem *mutation.System) *System {
 		db:             newDB(),
 	}
 }
+
+// HasTemplates includes conflicting templates which can become active
+// when another template is removed.
+func (s *System) HasTemplates() bool {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
+	return s.db.hasTemplates()
+}

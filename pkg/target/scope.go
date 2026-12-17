@@ -70,3 +70,15 @@ func (s *KindScope) IsEmpty() bool {
 func (s *KindScope) Matches(gvk schema.GroupVersionKind) bool {
 	return s == nil || s.all || gvk.Kind == "" || (!s.IsEmpty() && match.KindsMatch(s.kinds, gvk))
 }
+
+// KindNames returns nil if any kind could match. A non-nil empty
+// slice means no constraint applies at this enforcement point.
+func (s *KindScope) KindNames() []string {
+	if s == nil || s.all {
+		return nil
+	}
+	if s.IsEmpty() {
+		return []string{}
+	}
+	return match.KindNames(s.kinds)
+}
