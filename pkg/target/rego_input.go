@@ -7,13 +7,14 @@ import (
 	"slices"
 	"unicode/utf8"
 
+	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// RegoReviewInput reuses the objects decoded for matching. Let the standard
-// encoder handle the AdmissionRequest envelope, including omitempty and
-// options. Only the returned top-level map is owned by the Rego driver.
+// RegoReviewInput reuses the objects decoded for matching. The Rego driver
+// owns the top-level map and falls back to JSON if we cannot reproduce it.
 func (g *gkReview) RegoReviewInput() (map[string]any, error) {
 	if !g.isAdmission && g.auditReview == nil {
 		return nil, nil
@@ -31,18 +32,99 @@ func (g *gkReview) RegoReviewInput() (map[string]any, error) {
 		return nil, nil
 	}
 
-	req := g.AdmissionRequest
-	req.Object, req.OldObject = runtime.RawExtension{}, runtime.RawExtension{}
-	data, err := json.Marshal(&req)
-	if err != nil {
-		return nil, err
-	}
-	var review map[string]any
-	if err := json.Unmarshal(data, &review); err != nil {
-		return nil, err
+	review := g.regoEnvelope()
+	if review == nil {
+		return nil, nil
 	}
 	review["object"], review["oldObject"] = current, previous
 	return review, nil
+}
+
+// regoEnvelope mirrors admissionv1.AdmissionRequest's JSON fields. Keep
+// omitted fields distinct from explicit false, empty arrays and null.
+func (g *gkReview) regoEnvelope() map[string]any {
+	var options any
+	if g.Options.Raw != nil || g.Options.Object != nil {
+		raw, err := g.Options.MarshalJSON()
+		if err != nil || json.Unmarshal(raw, &options) != nil {
+			return nil
+		}
+	}
+
+	review := make(map[string]any, 15)
+	review["uid"] = string(g.UID)
+	review["kind"] = regoKind(g.Kind)
+	review["resource"] = regoResource(g.Resource)
+	review["operation"] = string(g.Operation)
+	review["userInfo"] = regoUserInfo(g.UserInfo)
+	review["options"] = options
+	if g.RequestKind != nil {
+		review["requestKind"] = regoKind(*g.RequestKind)
+	}
+	if g.RequestResource != nil {
+		review["requestResource"] = regoResource(*g.RequestResource)
+	}
+	if g.SubResource != "" {
+		review["subResource"] = g.SubResource
+	}
+	if g.RequestSubResource != "" {
+		review["requestSubResource"] = g.RequestSubResource
+	}
+	if g.Name != "" {
+		review["name"] = g.Name
+	}
+	if g.Namespace != "" {
+		review["namespace"] = g.Namespace
+	}
+	if g.DryRun != nil {
+		review["dryRun"] = *g.DryRun
+	}
+
+	// JSON replaces invalid UTF-8. Defer to it if any string would change.
+	if _, _, ok := regoValue(review); !ok {
+		return nil
+	}
+	return review
+}
+
+func regoKind(k metav1.GroupVersionKind) map[string]any {
+	return map[string]any{"group": k.Group, "version": k.Version, "kind": k.Kind}
+}
+
+func regoResource(r metav1.GroupVersionResource) map[string]any {
+	return map[string]any{"group": r.Group, "version": r.Version, "resource": r.Resource}
+}
+
+func regoUserInfo(info authenticationv1.UserInfo) map[string]any {
+	user := map[string]any{}
+	if info.Username != "" {
+		user["username"] = info.Username
+	}
+	if info.UID != "" {
+		user["uid"] = info.UID
+	}
+	if len(info.Groups) != 0 {
+		user["groups"] = regoStrings(info.Groups)
+	}
+	if len(info.Extra) != 0 {
+		extra := make(map[string]any, len(info.Extra))
+		for k, values := range info.Extra {
+			extra[k] = regoStrings(values)
+		}
+		user["extra"] = extra
+	}
+	return user
+}
+
+func regoStrings(values []string) any {
+	if values == nil {
+		return nil
+	}
+	out := make([]any, len(values))
+	for i, value := range values {
+		out[i] = value
+	}
+	return out
 }
 
 func regoObject(obj *unstructured.Unstructured, ext runtime.RawExtension) (any, bool) {

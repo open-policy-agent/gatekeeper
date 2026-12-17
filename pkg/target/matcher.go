@@ -3,6 +3,7 @@ package target
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/core/constraints"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/match"
@@ -168,4 +169,29 @@ func (*K8sValidationTarget) MatcherKeys(matcher constraints.Matcher) []string {
 		keys = append(keys, selector.Kinds...)
 	}
 	return keys
+}
+
+// ReviewPartition uses the explicit namespace shared by both objects in
+// Match. Namespace objects match their own names. Without an explicit
+// namespace, Match may use the cache or each object's declared namespace.
+func (*K8sValidationTarget) ReviewPartition(review any, kind string) string {
+	g, ok := review.(*gkReview)
+	if !ok || g.namespace == nil || kind == "" || kind == "Namespace" {
+		return ""
+	}
+	return g.namespace.Name
+}
+
+// MatcherPartition narrows only compiled matchers with one exact namespace.
+// Other selectors still run in Match.
+func (*K8sValidationTarget) MatcherPartition(matcher constraints.Matcher) string {
+	m, ok := matcher.(*Matcher)
+	if !ok || m.compiledMatch == nil || m.match == nil || len(m.match.Namespaces) != 1 {
+		return ""
+	}
+	name := string(m.match.Namespaces[0])
+	if strings.Contains(name, "*") {
+		return ""
+	}
+	return name
 }

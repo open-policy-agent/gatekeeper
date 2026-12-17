@@ -29,9 +29,10 @@ type K8sValidationTarget struct {
 }
 
 var (
-	_ handler.TargetHandler = &K8sValidationTarget{}
-	_ handler.ReviewIndexer = &K8sValidationTarget{}
-	_ handler.Cacher        = &K8sValidationTarget{}
+	_ handler.TargetHandler     = &K8sValidationTarget{}
+	_ handler.ReviewIndexer     = &K8sValidationTarget{}
+	_ handler.ReviewPartitioner = &K8sValidationTarget{}
+	_ handler.Cacher            = &K8sValidationTarget{}
 )
 
 func (h *K8sValidationTarget) GetName() string {

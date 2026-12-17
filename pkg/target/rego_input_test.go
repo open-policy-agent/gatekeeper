@@ -3,11 +3,14 @@ package target
 import (
 	"encoding/json"
 	"math"
+	"reflect"
 	"testing"
 
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/match"
 	"github.com/stretchr/testify/require"
 	admissionv1 "k8s.io/api/admission/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -99,4 +102,49 @@ func TestKindIndexConservative(t *testing.T) {
 	require.Empty(t, h.MatcherKeys(m))
 	m.match.Kinds[1].Kinds = nil
 	require.Empty(t, h.MatcherKeys(m))
+}
+
+func TestRegoEnvelopeMatchesJSON(t *testing.T) {
+	dryRun := false
+	req := admissionv1.AdmissionRequest{
+		UID: "uid", Operation: admissionv1.Update, Name: "api", Namespace: "team",
+		Kind:            metav1.GroupVersionKind{Group: "autoscaling", Version: "v1", Kind: "Scale"},
+		Resource:        metav1.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"},
+		RequestKind:     &metav1.GroupVersionKind{Group: "extensions", Version: "v1beta1", Kind: "Scale"},
+		RequestResource: &metav1.GroupVersionResource{Group: "extensions", Version: "v1beta1", Resource: "deployments"},
+		SubResource:     "scale", RequestSubResource: "original", DryRun: &dryRun,
+		UserInfo: authenticationv1.UserInfo{
+			Username: "user", UID: "123", Groups: []string{"one", "two"},
+			Extra: map[string]authenticationv1.ExtraValue{"nil": nil, "empty": {}, "values": {"<x>", "β"}},
+		},
+		Options: runtime.RawExtension{Raw: []byte(`{"dryRun":["All"],"n":9007199254740993}`)},
+	}
+	// Populate every field to catch additions when upgrading Kubernetes.
+	for _, r := range []admissionv1.AdmissionRequest{req, {}, {
+		Options:  runtime.RawExtension{Object: &metav1.DeleteOptions{DryRun: []string{"All"}}},
+		UserInfo: authenticationv1.UserInfo{Groups: []string{}, Extra: map[string]authenticationv1.ExtraValue{}},
+	}} {
+		g := &gkReview{AdmissionRequest: r, isAdmission: true}
+		data, err := json.Marshal(g)
+		require.NoError(t, err)
+		var want map[string]any
+		require.NoError(t, json.Unmarshal(data, &want))
+		got, err := g.RegoReviewInput()
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		if r.UID != "" {
+			require.Len(t, got, reflect.TypeOf(r).NumField())
+			require.Len(t, got["userInfo"], reflect.TypeOf(r.UserInfo).NumField())
+		}
+	}
+	for _, r := range []admissionv1.AdmissionRequest{
+		{Name: "bad\xff"},
+		{UserInfo: authenticationv1.UserInfo{Extra: map[string]authenticationv1.ExtraValue{"bad\xff": {"value"}}}},
+		{Options: runtime.RawExtension{Raw: []byte("{")}},
+	} {
+		g := &gkReview{AdmissionRequest: r, isAdmission: true}
+		got, err := g.RegoReviewInput()
+		require.NoError(t, err)
+		require.Nil(t, got, "use the JSON fallback")
+	}
 }
