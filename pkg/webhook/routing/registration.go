@@ -55,7 +55,8 @@ type Registration struct {
 	validation   bool
 	kinds        Kinds
 	mu           sync.Mutex
-	// A restarted container can inherit its pod's previous vote.
+	// A new process must invalidate votes based on an earlier pod list,
+	// including when it inherits the previous process's Pod UID.
 	confirmedBroad bool
 	podUID         types.UID
 }
@@ -205,6 +206,13 @@ func (r *Registration) sync(ctx context.Context, publish bool) error {
 	if expr != "" {
 		desired = []admissionv1.MatchCondition{{Name: conditionName, Expression: expr}}
 	}
+	// A peer may have listed pods before this replica joined and still be
+	// about to install a filter. Even if there is nothing to withdraw, write
+	// an empty vote set once to invalidate that peer's resourceVersion.
+	broad := votes == ""
+	if enabled && broad && !r.confirmedBroad && annotations[votesAnnotation] == "" && slices.Equal(desired, conditions) {
+		votes = "{}"
+	}
 	if votes != annotations[votesAnnotation] || !slices.Equal(desired, conditions) {
 		previous, ok := cfg.DeepCopyObject().(client.Object)
 		if !ok {
@@ -224,7 +232,7 @@ func (r *Registration) sync(ctx context.Context, publish bool) error {
 			return updateErr
 		}
 	}
-	r.confirmedBroad = votes == ""
+	r.confirmedBroad = broad
 	return err
 }
 

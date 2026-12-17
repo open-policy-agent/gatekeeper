@@ -231,6 +231,75 @@ func TestStaleVoteCannotRestoreFilter(t *testing.T) {
 	require.Empty(t, readConfig(t, c).Webhooks[1].MatchConditions)
 }
 
+func TestJoiningReplicaInvalidatesPendingFilter(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		refresh bool
+	}{
+		{name: "before first refresh"},
+		{name: "after broad refresh", refresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, a, b := newReplicaTest(t)
+			ctx := t.Context()
+			pod := &corev1.Pod{}
+			require.NoError(t, c.Get(ctx, b.pod, pod))
+			require.NoError(t, c.Delete(ctx, pod))
+			a.writer = delayedWriter{c, func() {
+				// A has listed only itself. B starts before A commits its vote.
+				pod.ResourceVersion = ""
+				require.NoError(t, c.Create(ctx, pod))
+				if tc.refresh {
+					b.kinds = func(context.Context) []string { return nil }
+					require.NoError(t, b.refresh(ctx))
+				}
+				release, err := b.BeforeChange(ctx)
+				require.NoError(t, err)
+				b.kinds = func(context.Context) []string { return []string{serviceKind} }
+				release()
+			}}
+			require.True(t, apierrors.IsConflict(a.refresh(ctx)))
+			require.Empty(t, readConfig(t, c).Webhooks[1].MatchConditions)
+			a.writer = c
+			require.NoError(t, a.refresh(ctx))
+			require.NoError(t, b.refresh(ctx))
+			require.Empty(t, readConfig(t, c).Webhooks[1].MatchConditions)
+			b.kinds = a.kinds
+			require.NoError(t, b.refresh(ctx))
+			require.Len(t, readConfig(t, c).Webhooks[1].MatchConditions, 1)
+		})
+	}
+}
+
+func TestJoiningReplicaRetriesWithdrawal(t *testing.T) {
+	c, _, b := newReplicaTest(t)
+	ctx := t.Context()
+	b.kinds = func(context.Context) []string { return nil }
+	b.writer = failingWriter{c}
+	require.Error(t, b.refresh(ctx))
+	release, err := b.BeforeChange(ctx)
+	require.Error(t, err)
+	require.Nil(t, release)
+
+	b.writer = c
+	initial := readConfig(t, c)
+	release, err = b.BeforeChange(ctx)
+	require.NoError(t, err)
+	release()
+	withdrawn := readConfig(t, c)
+	require.NotEqual(t, initial.ResourceVersion, withdrawn.ResourceVersion)
+	require.Empty(t, withdrawn.Webhooks[1].MatchConditions)
+	// Subsequent policy changes can share the withdrawal until B votes.
+	release, err = b.BeforeChange(ctx)
+	require.NoError(t, err)
+	release()
+	require.Equal(t, withdrawn.ResourceVersion, readConfig(t, c).ResourceVersion)
+	require.NoError(t, b.refresh(ctx))
+	stable := readConfig(t, c)
+	require.NoError(t, b.refresh(ctx))
+	require.Equal(t, stable.ResourceVersion, readConfig(t, c).ResourceVersion)
+}
+
 func TestNewPodCannotReuseVote(t *testing.T) {
 	c, a, b := newReplicaTest(t)
 	ctx := t.Context()
