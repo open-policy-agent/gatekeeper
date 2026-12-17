@@ -34,6 +34,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -150,6 +151,14 @@ func (h *mutationHandler) Handle(ctx context.Context, req admission.Request) adm
 }
 
 func (h *mutationHandler) mutateRequest(ctx context.Context, req *admission.Request) admission.Response {
+	// Consult the mutator index before decoding the whole payload. A
+	// mismatch between the envelope and payload still takes the normal path.
+	gvk := schema.GroupVersionKind(req.Kind)
+	if req.Namespace != "" && (gvk.Group != "" || gvk.Kind != namespaceKind) && !h.mutationSystem.HasCandidatesForKind(gvk, req.Operation) {
+		if actual, ok := payloadKind(req.Object.Raw); ok && actual == gvk {
+			return admission.Allowed("Resource was not mutated")
+		}
+	}
 	obj := unstructured.Unstructured{}
 	if err := obj.UnmarshalJSON(req.Object.Raw); err != nil {
 		h.log.Error(err, "failed to unmarshal", "object", string(req.Object.Raw))

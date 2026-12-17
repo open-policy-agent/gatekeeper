@@ -28,14 +28,15 @@ func TestNamespacePartitions(t *testing.T) {
 
 	for _, tc := range []struct {
 		names []any
-		want  string
+		want  []string
 	}{
-		{nil, ""},
-		{[]any{"explicit"}, "explicit"},
-		{[]any{"explicit", "declared"}, ""},
-		{[]any{"exp*"}, ""},
-		{[]any{"*cit"}, ""},
-		{[]any{"*"}, ""},
+		{nil, nil},
+		{[]any{"explicit"}, []string{"explicit"}},
+		{[]any{"explicit", "declared"}, []string{"explicit", "declared"}},
+		{[]any{"explicit", "other*"}, nil},
+		{[]any{"exp*"}, nil},
+		{[]any{"*cit"}, nil},
+		{[]any{"*"}, nil},
 	} {
 		c := makeConstraint(setNamespaceSelector("team", "blue"))
 		if tc.names != nil {
@@ -43,6 +44,6 @@ func TestNamespacePartitions(t *testing.T) {
 		}
 		matcher, err := h.ToMatcher(c)
 		require.NoError(t, err)
-		require.Equal(t, tc.want, h.MatcherPartition(matcher), "namespaces %v", tc.names)
+		require.Equal(t, tc.want, h.MatcherPartitions(matcher), "namespaces %v", tc.names)
 	}
 }

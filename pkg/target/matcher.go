@@ -182,16 +182,28 @@ func (*K8sValidationTarget) ReviewPartition(review any, kind string) string {
 	return g.namespace.Name
 }
 
-// MatcherPartition narrows only compiled matchers with one exact namespace.
-// Other selectors still run in Match.
-func (*K8sValidationTarget) MatcherPartition(matcher constraints.Matcher) string {
+// MatcherPartitions indexes exact namespaces. A single wildcard makes
+// the entire matcher a candidate in every namespace.
+func (*K8sValidationTarget) MatcherPartitions(matcher constraints.Matcher) []string {
 	m, ok := matcher.(*Matcher)
-	if !ok || m.compiledMatch == nil || m.match == nil || len(m.match.Namespaces) != 1 {
-		return ""
+	if !ok || m.compiledMatch == nil || m.match == nil || len(m.match.Namespaces) == 0 {
+		return nil
 	}
-	name := string(m.match.Namespaces[0])
-	if strings.Contains(name, "*") {
-		return ""
+	names := make([]string, len(m.match.Namespaces))
+	for i, n := range m.match.Namespaces {
+		if n == "" || strings.Contains(string(n), "*") {
+			return nil
+		}
+		names[i] = string(n)
 	}
-	return name
+	return names
+}
+
+// MatcherPartition keeps the single-partition interface available to
+// clients that cannot index a matcher in several namespaces.
+func (h *K8sValidationTarget) MatcherPartition(matcher constraints.Matcher) string {
+	if names := h.MatcherPartitions(matcher); len(names) == 1 {
+		return names[0]
+	}
+	return ""
 }

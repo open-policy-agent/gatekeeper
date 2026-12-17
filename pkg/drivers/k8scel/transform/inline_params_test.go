@@ -645,9 +645,9 @@ func TestSpecializedMatchParity(t *testing.T) {
 			[]interface{}{map[string]interface{}{"kinds": []interface{}{"ConfigMap"}, "apiGroups": []interface{}{""}}},
 			[]interface{}{map[string]interface{}{"kinds": []interface{}{"Pod"}, "apiGroups": []interface{}{""}}, map[string]interface{}{"kinds": []interface{}{"ConfigMap"}, "apiGroups": []interface{}{"example.com"}}},
 		}},
-		{condition: MatchNameGlobV1Beta1(), field: "name", values: []interface{}{nil, int64(1), "", "test", "test*", "*test*", "\u30c6\u30b9\u30c8*", "a\"b*", "["}},
-		{condition: MatchNamespacesGlobV1Beta1(), field: "namespaces", values: []interface{}{nil, "invalid", []interface{}{}, []interface{}{nil}, []interface{}{"test"}, []interface{}{"test*", "*-suffix"}, []interface{}{"*", "["}}},
-		{condition: MatchExcludedNamespacesGlobV1Beta1(), field: "excludedNamespaces", values: []interface{}{nil, "invalid", []interface{}{}, []interface{}{nil}, []interface{}{"test"}, []interface{}{"test*", "*-suffix"}, []interface{}{"*", "["}}},
+		{condition: MatchNameGlobV1Beta1(), field: "name", values: []interface{}{nil, int64(1), "", "$obj", "test", "test*", "*test*", "\u30c6\u30b9\u30c8*", "a\"b*", "["}},
+		{condition: MatchNamespacesGlobV1Beta1(), field: "namespaces", values: []interface{}{nil, "invalid", []interface{}{}, []interface{}{nil}, []interface{}{"test"}, []interface{}{"other", "test", "$obj"}, []interface{}{"miss", "test*"}, []interface{}{"test*", "*-suffix"}, []interface{}{"*", "["}}},
+		{condition: MatchExcludedNamespacesGlobV1Beta1(), field: "excludedNamespaces", values: []interface{}{nil, "invalid", []interface{}{}, []interface{}{nil}, []interface{}{"test"}, []interface{}{"other", "test", "$obj"}, []interface{}{"miss", "test*"}, []interface{}{"test*", "*-suffix"}, []interface{}{"*", "["}}},
 	}
 	objects := []map[string]interface{}{
 		nil,
@@ -657,6 +657,7 @@ func TestSpecializedMatchParity(t *testing.T) {
 		{"metadata": map[string]interface{}{"name": "other", "namespace": "other"}},
 		{"metadata": map[string]interface{}{"generateName": "test", "namespace": "test-suffix"}},
 		{"metadata": map[string]interface{}{"name": "test", "namespace": ""}},
+		{"metadata": map[string]interface{}{"name": "$obj", "namespace": "$obj"}},
 	}
 	for _, object := range objects {
 		if object != nil {
@@ -890,5 +891,18 @@ func newInlineTestTemplate(source *schema.Source) *templates.ConstraintTemplate 
 				}},
 			}},
 		},
+	}
+}
+
+func TestLiteralSelectors(t *testing.T) {
+	name, ok := specializeNameMatch("x.obj")
+	namespaces, valid := specializeNamespaceMatch([]any{"x.obj", "other"}, false)
+	if !ok || !valid || !strings.Contains(name, " == ") || !strings.Contains(namespaces, " in ") {
+		t.Fatalf("expected literal selectors: %s, %s", name, namespaces)
+	}
+	for _, expr := range []string{name, namespaces} {
+		if strings.Contains(expr, ".matches(") || strings.Contains(expr, ".exists(") || !strings.Contains(expr, "oldObject") {
+			t.Fatalf("unexpected expression: %s", expr)
+		}
 	}
 }

@@ -35,6 +35,7 @@ func TestConstraintResourceFilter(t *testing.T) {
 		resources []string
 	}{
 		{"core", kindMatcher{{Groups: core, Kinds: []string{"Service", podKind}}, {Groups: core, Kinds: []string{podKind}}}, core, []string{string(corev1.ResourcePods), string(corev1.ResourceServices)}},
+		{"additional core resources", kindMatcher{{Groups: core, Kinds: []string{"Endpoints", "Event", "LimitRange", "Namespace", "Node", "PersistentVolume", "PodTemplate", "ServiceAccount"}}}, core, []string{"endpoints", "events", "limitranges", "namespaces", "nodes", "persistentvolumes", "podtemplates", "serviceaccounts"}},
 		{"unmapped kind", kindMatcher{{Groups: core, Kinds: []string{podKind, "FutureKind"}}}, core, all},
 		{"wildcard kind", kindMatcher{{Groups: core, Kinds: all}}, core, all},
 		{"missing kind", kindMatcher{{Groups: core}}, core, all},

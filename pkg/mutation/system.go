@@ -14,6 +14,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/schema"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/pkg/errors"
+	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
@@ -168,17 +169,24 @@ func (s *System) GetConflicts(id types.ID) map[types.ID]bool {
 // HasCandidates checks whether a mutation could apply before the webhook
 // resolves the namespace. Unknown mutators still go through normal matching.
 func (s *System) HasCandidates(mutable *types.Mutable) bool {
+	if mutable == nil || mutable.Object == nil {
+		return true
+	}
+	return s.HasCandidatesForKind(mutable.Object.GroupVersionKind(), mutable.Operation)
+}
+
+// HasCandidatesForKind performs the same check before decoding the payload.
+func (s *System) HasCandidatesForKind(gvk runtimeschema.GroupVersionKind, operation admissionv1.Operation) bool {
 	s.mux.RLock()
 	defer s.mux.RUnlock()
 
-	if mutable == nil || mutable.Object == nil || s.candidateMutators.hasGVKChangingMutators() {
+	if s.candidateMutators.hasGVKChangingMutators() {
 		return true
 	}
-	gvk := mutable.Object.GroupVersionKind()
 	if gvk.Kind == "" || gvk.Version == "" {
 		return true
 	}
-	for _, id := range s.mutationCandidateIDs(mutable) {
+	for _, id := range s.candidatesForOperation(gvk, operation) {
 		m, ok := s.mutatorsMap[id].(interface {
 			MatchesKind(runtimeschema.GroupVersionKind) bool
 		})
@@ -382,7 +390,11 @@ func (s *System) mutationCandidateIDs(mutable *types.Mutable) []types.ID {
 		return s.orderedMutators.ids
 	}
 
-	if mutable.Operation == "" {
+	return s.candidatesForOperation(gvk, mutable.Operation)
+}
+
+func (s *System) candidatesForOperation(gvk runtimeschema.GroupVersionKind, operation admissionv1.Operation) []types.ID {
+	if operation == "" {
 		// Empty operation is used by non-admission mutation callers. The exact
 		// empty-operation semantics live in each mutator's Matches method, so the
 		// index only filters by GVK here.
@@ -391,7 +403,7 @@ func (s *System) mutationCandidateIDs(mutable *types.Mutable) []types.ID {
 
 	return s.candidateMutators.candidates(schema.Binding{
 		GVK:       gvk,
-		Operation: mutable.Operation,
+		Operation: operation,
 	})
 }
 

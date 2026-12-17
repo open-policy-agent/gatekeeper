@@ -1,6 +1,7 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -15,9 +16,12 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
 	admissionv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
+	kjson "k8s.io/apimachinery/pkg/util/json"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
@@ -178,6 +182,11 @@ func (h *webhookHandler) skipExcludedNamespace(req *admissionv1.AdmissionRequest
 		data = req.Object.Raw
 	}
 
+	// A core Namespace is excluded by its own name. All other resources
+	// use the request namespace, including cross-group subresources.
+	if gvk, ok := payloadKind(data); ok && (gvk.Group != "" || gvk.Kind != namespaceKind) {
+		return h.processExcluder.IsNamespaceExcluded(excludedProcess, &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace}})
+	}
 	obj := &unstructured.Unstructured{}
 	if _, _, err := deserializer.Decode(data, nil, obj); err != nil {
 		return false, err
@@ -202,4 +211,37 @@ func GetCertNameVerifier() func(cs tls.ConnectionState) error {
 		}
 		return fmt.Errorf("failed to verify CN name of certificate")
 	}
+}
+
+// payloadKind reads the type from the object itself. The request can name a
+// different kind on subresources. Fall back to full decoding for ambiguous
+// input, including duplicate or escaped type fields and numeric overflow.
+func payloadKind(raw []byte) (schema.GroupVersionKind, bool) {
+	// Decoding into TypeMeta skips unknown fields, including numbers that
+	// cannot be represented by the unstructured decoder. A 309-digit
+	// integer or an exponent can overflow. Leave those to the full decoder.
+	if len(raw) == 0 || raw[0] != '{' || bytes.IndexByte(raw, '\\') >= 0 ||
+		bytes.Count(raw, []byte(`"kind"`)) != 1 || bytes.Count(raw, []byte(`"apiVersion"`)) != 1 {
+		return schema.GroupVersionKind{}, false
+	}
+	digits := 0
+	for _, b := range raw {
+		if b >= '0' && b <= '9' {
+			digits++
+			if digits >= 309 {
+				return schema.GroupVersionKind{}, false
+			}
+		} else {
+			if digits != 0 && (b == 'e' || b == 'E') {
+				return schema.GroupVersionKind{}, false
+			}
+			digits = 0
+		}
+	}
+	var tm metav1.TypeMeta
+	if kjson.Unmarshal(raw, &tm) != nil || tm.Kind == "" || tm.APIVersion == "" {
+		return schema.GroupVersionKind{}, false
+	}
+	gvk := tm.GroupVersionKind()
+	return gvk, gvk.Version != ""
 }

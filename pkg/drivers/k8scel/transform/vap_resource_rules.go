@@ -13,6 +13,14 @@ import (
 // Only use fixed core API mappings. A CRD can be removed and re-created with
 // a different plural while the generated policy is still in effect.
 var coreResources = map[string]corev1.ResourceName{
+	"Endpoints":             "endpoints",
+	"Event":                 "events",
+	"LimitRange":            "limitranges",
+	"Namespace":             "namespaces",
+	"Node":                  "nodes",
+	"PersistentVolume":      "persistentvolumes",
+	"PodTemplate":           "podtemplates",
+	"ServiceAccount":        "serviceaccounts",
 	"ConfigMap":             corev1.ResourceConfigMaps,
 	"PersistentVolumeClaim": corev1.ResourcePersistentVolumeClaims,
 	"Pod":                   corev1.ResourcePods,

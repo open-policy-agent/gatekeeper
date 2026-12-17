@@ -1,7 +1,6 @@
 package transform
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -51,36 +50,32 @@ func NewWrapper(req *admissionv1.AdmissionRequest) (*RequestWrapper, error) {
 	return newWrapper(req, nil, nil)
 }
 
-func newWrapper(req *admissionv1.AdmissionRequest, obj, old *unstructured.Unstructured) (*RequestWrapper, error) {
-	var object runtime.Object
+func decodeObject(obj *unstructured.Unstructured, raw []byte) (runtime.Object, error) {
 	if obj != nil {
-		object = obj
-	} else if len(req.Object.Raw) != 0 {
-		object = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.Object.Raw, object); err != nil {
-			return nil, fmt.Errorf("%w: could not unmarshal object", err)
-		}
+		return obj, nil
 	}
-
-	var oldObject runtime.Object
-	if old != nil {
-		oldObject = old
-	} else if len(req.OldObject.Raw) != 0 {
-		oldObject = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.OldObject.Raw, oldObject); err != nil {
-			return nil, fmt.Errorf("%w: could not unmarshal old object", err)
-		}
+	if len(raw) == 0 {
+		return nil, nil
 	}
+	decoded := &unstructured.Unstructured{}
+	if err := decoded.UnmarshalJSON(raw); err != nil {
+		return nil, err
+	}
+	return decoded, nil
+}
 
-	// this may be unnecessary, since GetOptions() may not be used by downstream
-	// code, but is better than doing this lazily and needing to panic if GetOptions()
-	// fails.
-	var options runtime.Object
-	if len(req.Options.Raw) != 0 {
-		options = &unstructured.Unstructured{}
-		if err := json.Unmarshal(req.Options.Raw, options); err != nil {
-			return nil, fmt.Errorf("%w: could not unmarshal options", err)
-		}
+func newWrapper(req *admissionv1.AdmissionRequest, obj, old *unstructured.Unstructured) (*RequestWrapper, error) {
+	object, err := decodeObject(obj, req.Object.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not unmarshal object", err)
+	}
+	oldObject, err := decodeObject(old, req.OldObject.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not unmarshal old object", err)
+	}
+	options, err := decodeObject(nil, req.Options.Raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: could not unmarshal options", err)
 	}
 	return &RequestWrapper{
 		ar:               req,

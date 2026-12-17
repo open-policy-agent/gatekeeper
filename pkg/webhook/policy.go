@@ -853,8 +853,7 @@ func (h *validationHandler) skipUnmatchedReview(ctx context.Context, req *admiss
 			if raw == nil {
 				continue
 			}
-			obj := &unstructured.Unstructured{}
-			if err := obj.UnmarshalJSON(raw); err != nil || obj.GroupVersionKind() != gvk {
+			if actual, ok := payloadKind(raw); !ok || actual != gvk {
 				return false
 			}
 		}
