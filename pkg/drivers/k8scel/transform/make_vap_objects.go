@@ -415,7 +415,8 @@ func constraintToBinding(constraint *unstructured.Unstructured, actions []string
 // so it does not consume one of the policy's limited match condition slots.
 //
 // The binding's resource rules are intersected with the policy's match constraints, so
-// every field except scope is a wildcard. "*/*" keeps subresources the policy matches.
+// every field except scope is a wildcard. "*/*" matches all resources and subresources;
+// the API server rejects it combined with other entries.
 // A missing, "*" or unrecognized scope returns no rules, which leaves the binding
 // unconstrained, matching the webhook behavior.
 func scopeToResourceRules(constraint *unstructured.Unstructured) ([]admissionregistrationv1beta1.NamedRuleWithOperations, error) {
@@ -445,7 +446,7 @@ func scopeToResourceRules(constraint *unstructured.Unstructured) ([]admissionreg
 				Rule: admissionregistrationv1beta1.Rule{
 					APIGroups:   []string{"*"},
 					APIVersions: []string{"*"},
-					Resources:   []string{"*", "*/*"},
+					Resources:   []string{"*/*"},
 					Scope:       ptr.To(ruleScope),
 				},
 			},

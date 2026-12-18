@@ -682,7 +682,7 @@ func TestV1beta1ToV1(t *testing.T) {
 								Rule: admissionregistrationv1beta1.Rule{
 									APIGroups:   []string{"*"},
 									APIVersions: []string{"*"},
-									Resources:   []string{"*", "*/*"},
+									Resources:   []string{"*/*"},
 									Scope:       ptr.To(admissionregistrationv1beta1.NamespacedScope),
 								},
 							},
@@ -702,7 +702,7 @@ func TestV1beta1ToV1(t *testing.T) {
 								Rule: admissionregistrationv1.Rule{
 									APIGroups:   []string{"*"},
 									APIVersions: []string{"*"},
-									Resources:   []string{"*", "*/*"},
+									Resources:   []string{"*/*"},
 									Scope:       ptr.To(admissionregistrationv1.NamespacedScope),
 								},
 							},
