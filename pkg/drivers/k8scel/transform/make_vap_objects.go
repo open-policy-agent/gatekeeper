@@ -400,7 +400,57 @@ func constraintToBinding(constraint *unstructured.Unstructured, actions []string
 		}
 		binding.Spec.MatchResources.NamespaceSelector = namespaceSelector
 	}
+
+	resourceRules, err := scopeToResourceRules(constraint)
+	if err != nil {
+		return nil, err
+	}
+	binding.Spec.MatchResources.ResourceRules = resourceRules
 	return binding, nil
+}
+
+// scopeToResourceRules translates spec.match.scope into binding resource rules so the
+// API server applies the same scope filter as Gatekeeper's webhook (see scopeMatch in
+// pkg/mutation/match). Scope is enforced on the binding instead of as a match condition
+// so it does not consume one of the policy's limited match condition slots.
+//
+// The binding's resource rules are intersected with the policy's match constraints, so
+// every field except scope is a wildcard. "*/*" keeps subresources the policy matches.
+// A missing, "*" or unrecognized scope returns no rules, which leaves the binding
+// unconstrained, matching the webhook behavior.
+func scopeToResourceRules(constraint *unstructured.Unstructured) ([]admissionregistrationv1beta1.NamedRuleWithOperations, error) {
+	value, found, err := unstructured.NestedFieldNoCopy(constraint.Object, "spec", "match", "scope")
+	if err != nil || !found {
+		return nil, err
+	}
+	scope, ok := value.(string)
+	if !ok {
+		return nil, nil
+	}
+
+	var ruleScope admissionregistrationv1beta1.ScopeType
+	switch scope {
+	case string(admissionregistrationv1beta1.NamespacedScope):
+		ruleScope = admissionregistrationv1beta1.NamespacedScope
+	case string(admissionregistrationv1beta1.ClusterScope):
+		ruleScope = admissionregistrationv1beta1.ClusterScope
+	default:
+		return nil, nil
+	}
+
+	return []admissionregistrationv1beta1.NamedRuleWithOperations{
+		{
+			RuleWithOperations: admissionregistrationv1beta1.RuleWithOperations{
+				Operations: []admissionregistrationv1beta1.OperationType{admissionregistrationv1beta1.OperationAll},
+				Rule: admissionregistrationv1beta1.Rule{
+					APIGroups:   []string{"*"},
+					APIVersions: []string{"*"},
+					Resources:   []string{"*", "*/*"},
+					Scope:       ptr.To(ruleScope),
+				},
+			},
+		},
+	}, nil
 }
 
 func GetVAPBindingName(kind, constraintName string) string {

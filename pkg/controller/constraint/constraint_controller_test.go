@@ -669,6 +669,50 @@ func TestV1beta1ToV1(t *testing.T) {
 			expectedError: nil,
 		},
 		{
+			name: "resource rules carrying match scope",
+			v1beta1Obj: &admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-binding"},
+				Spec: admissionregistrationv1beta1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        "test-policy",
+					ValidationActions: []admissionregistrationv1beta1.ValidationAction{admissionregistrationv1beta1.Deny},
+					MatchResources: &admissionregistrationv1beta1.MatchResources{
+						ResourceRules: []admissionregistrationv1beta1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1beta1.RuleWithOperations{
+								Operations: []admissionregistrationv1beta1.OperationType{admissionregistrationv1beta1.OperationAll},
+								Rule: admissionregistrationv1beta1.Rule{
+									APIGroups:   []string{"*"},
+									APIVersions: []string{"*"},
+									Resources:   []string{"*", "*/*"},
+									Scope:       ptr.To(admissionregistrationv1beta1.NamespacedScope),
+								},
+							},
+						}},
+					},
+				},
+			},
+			expectedObj: &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-binding"},
+				Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+					PolicyName:        "test-policy",
+					ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+					MatchResources: &admissionregistrationv1.MatchResources{
+						ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+							RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+								Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+								Rule: admissionregistrationv1.Rule{
+									APIGroups:   []string{"*"},
+									APIVersions: []string{"*"},
+									Resources:   []string{"*", "*/*"},
+									Scope:       ptr.To(admissionregistrationv1.NamespacedScope),
+								},
+							},
+						}},
+					},
+				},
+			},
+			expectedError: nil,
+		},
+		{
 			name: "unrecognized enforcement action",
 			v1beta1Obj: &admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding{
 				ObjectMeta: metav1.ObjectMeta{

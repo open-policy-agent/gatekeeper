@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,10 +22,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	rschema "k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/admission/plugin/cel"
 	"k8s.io/apiserver/pkg/admission/plugin/webhook"
 	"k8s.io/apiserver/pkg/admission/plugin/webhook/matchconditions"
 	namespacematcher "k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/namespace"
+	"k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/rules"
 	"k8s.io/apiserver/pkg/cel/environment"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -108,10 +111,6 @@ func TestTemplateToPolicyDefinition(t *testing.T) {
 						{
 							Name:       "gatekeeper_internal_match_kinds",
 							Expression: matchKinds,
-						},
-						{
-							Name:       "gatekeeper_internal_match_scope",
-							Expression: matchScope,
 						},
 					},
 					Validations: []admissionregistrationv1beta1.Validation{
@@ -435,7 +434,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 6, // 1 template + 5 standard matchers
+			expectedMatchConditions: 5, // 1 template + 4 standard matchers
 			expectedResourceRules:   1, // default wildcard rule
 			hasNamespaceSelector:    false,
 			hasObjectSelector:       false,
@@ -461,7 +460,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 6,
+			expectedMatchConditions: 5,
 			expectedResourceRules:   1,
 			hasNamespaceSelector:    false,
 			hasObjectSelector:       false,
@@ -490,7 +489,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 6,
+			expectedMatchConditions: 5,
 			expectedResourceRules:   1,
 			hasNamespaceSelector:    true,
 			hasObjectSelector:       true,
@@ -519,7 +518,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:       nil,
 			exemptedNamespaces:       nil,
-			expectedMatchConditions:  7, // 1 template + 5 standard + 1 webhook
+			expectedMatchConditions:  6, // 1 template + 4 standard + 1 webhook
 			expectedResourceRules:    1,
 			hasWebhookMatchCondition: true,
 		},
@@ -530,7 +529,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      []string{"kube-system", "kube-public"},
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 7, // 1 template + 5 standard + 1 excluded
+			expectedMatchConditions: 6, // 1 template + 4 standard + 1 excluded
 			expectedResourceRules:   1,
 			hasExcludedCondition:    true,
 		},
@@ -541,7 +540,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      []string{"gatekeeper-system"},
-			expectedMatchConditions: 6, // 1 template + 5 standard
+			expectedMatchConditions: 5, // 1 template + 4 standard
 			expectedResourceRules:   1,
 			hasExemptedCondition:    false,
 		},
@@ -552,7 +551,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			webhookConfig:           nil,
 			excludedNamespaces:      []string{"kube-system"},
 			exemptedNamespaces:      []string{"gatekeeper-system"},
-			expectedMatchConditions: 7, // 1 template + 5 standard + 1 excluded
+			expectedMatchConditions: 6, // 1 template + 4 standard + 1 excluded
 			expectedResourceRules:   1,
 			hasExcludedCondition:    true,
 			hasExemptedCondition:    false,
@@ -588,7 +587,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:       []string{"kube-system", "kube-public"},
 			exemptedNamespaces:       []string{"gatekeeper-system", "monitoring"},
-			expectedMatchConditions:  8, // 1 template + 5 standard + 1 webhook + 1 excluded
+			expectedMatchConditions:  7, // 1 template + 4 standard + 1 webhook + 1 excluded
 			expectedResourceRules:    1,
 			hasNamespaceSelector:     true,
 			hasWebhookMatchCondition: true,
@@ -621,7 +620,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 6,
+			expectedMatchConditions: 5,
 			expectedResourceRules:   2,
 		},
 		{
@@ -643,7 +642,7 @@ func TestTemplateToPolicyDefinitionWithWebhookConfig(t *testing.T) {
 			},
 			excludedNamespaces:      nil,
 			exemptedNamespaces:      nil,
-			expectedMatchConditions: 6,
+			expectedMatchConditions: 5,
 			expectedResourceRules:   1,
 		},
 	}
@@ -1727,7 +1726,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				},
 			},
 			excludedNamespaces:  nil,
-			expectedConditions:  6, // 1 from source + 5 standard matchers
+			expectedConditions:  5, // 1 from source + 4 standard matchers
 			checkExcludedExists: false,
 		},
 		{
@@ -1738,7 +1737,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				},
 			},
 			excludedNamespaces:  []string{"kube-system", "default"},
-			expectedConditions:  7, // 1 from source + 5 standard + 1 excluded
+			expectedConditions:  6, // 1 from source + 4 standard + 1 excluded
 			checkExcludedExists: true,
 		},
 		{
@@ -1747,7 +1746,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				MatchConditions: []schema.MatchCondition{},
 			},
 			excludedNamespaces:  nil,
-			expectedConditions:  5, // 5 standard
+			expectedConditions:  4, // 4 standard
 			checkExcludedExists: false,
 		},
 		{
@@ -1759,7 +1758,7 @@ func TestBuildMatchConditions(t *testing.T) {
 				},
 			},
 			excludedNamespaces:  []string{"kube-system"},
-			expectedConditions:  8, // 2 from source + 5 standard + 1 excluded
+			expectedConditions:  7, // 2 from source + 4 standard + 1 excluded
 			checkExcludedExists: true,
 		},
 	}
@@ -1997,6 +1996,134 @@ func TestAppendWebhookMatchConditions(t *testing.T) {
 				}
 				if !foundWebhook {
 					t.Error("expected webhook condition but not found")
+				}
+			}
+		})
+	}
+}
+
+func TestConstraintToBindingScope(t *testing.T) {
+	type target struct {
+		name        string
+		kind        string
+		resource    string
+		subresource string
+		namespace   string
+	}
+	configMap := target{name: "namespaced", kind: "ConfigMap", resource: "configmaps", namespace: "somens"}
+	podStatus := target{name: "namespaced_subresource", kind: "Pod", resource: "pods", subresource: "status", namespace: "somens"}
+	clusterRole := target{name: "cluster_scoped", kind: "ClusterRole", resource: "clusterroles"}
+	// The API server sets the request namespace to the name of a Namespace object.
+	namespaceObject := target{name: "namespace_object", kind: "Namespace", resource: "namespaces", namespace: "somens"}
+
+	tests := []struct {
+		name      string
+		scope     interface{}
+		setScope  bool
+		wantRules bool
+		matches   map[string]bool
+	}{
+		{name: "no scope", matches: map[string]bool{configMap.name: true, podStatus.name: true, clusterRole.name: true, namespaceObject.name: true}},
+		{name: "wildcard", scope: "*", setScope: true, matches: map[string]bool{configMap.name: true, podStatus.name: true, clusterRole.name: true, namespaceObject.name: true}},
+		{name: "unknown scope", scope: "namespaced", setScope: true, matches: map[string]bool{configMap.name: true, podStatus.name: true, clusterRole.name: true, namespaceObject.name: true}},
+		{name: "non-string scope", scope: int64(1), setScope: true, matches: map[string]bool{configMap.name: true, podStatus.name: true, clusterRole.name: true, namespaceObject.name: true}},
+		{name: "Namespaced", scope: "Namespaced", setScope: true, wantRules: true, matches: map[string]bool{configMap.name: true, podStatus.name: true, clusterRole.name: false, namespaceObject.name: false}},
+		{name: "Cluster", scope: "Cluster", setScope: true, wantRules: true, matches: map[string]bool{configMap.name: false, podStatus.name: false, clusterRole.name: true, namespaceObject.name: true}},
+	}
+
+	bindingFuncs := map[string]func(*unstructured.Unstructured, []string) (*admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding, error){
+		"template":   ConstraintToBinding,
+		"constraint": ConstraintToInlinedBinding,
+	}
+
+	for _, test := range tests {
+		for mode, toBinding := range bindingFuncs {
+			t.Run(fmt.Sprintf("%s/%s", mode, test.name), func(t *testing.T) {
+				constraint := newTestConstraint("", nil, nil, &unstructured.Unstructured{})
+				if test.setScope {
+					if err := unstructured.SetNestedField(constraint.Object, test.scope, "spec", "match", "scope"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				binding, err := toBinding(constraint, []string{"deny"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				rules := binding.Spec.MatchResources.ResourceRules
+				if got := len(rules) > 0; got != test.wantRules {
+					t.Fatalf("resource rules present = %v, want %v: %+v", got, test.wantRules, rules)
+				}
+
+				for _, tgt := range []target{configMap, podStatus, clusterRole, namespaceObject} {
+					attributes := admission.NewAttributesRecord(nil, nil,
+						rschema.GroupVersionKind{Version: "v1", Kind: tgt.kind}, tgt.namespace, "somename",
+						rschema.GroupVersionResource{Version: "v1", Resource: tgt.resource}, tgt.subresource,
+						admission.Update, nil, false, nil)
+					if got := bindingRulesMatch(rules, attributes); got != test.matches[tgt.name] {
+						t.Errorf("%s: binding matches = %v, want %v", tgt.name, got, test.matches[tgt.name])
+					}
+				}
+			})
+		}
+	}
+}
+
+// bindingRulesMatch mirrors how the API server evaluates a binding's resource rules:
+// empty rules match everything, otherwise any matching rule selects the request.
+func bindingRulesMatch(namedRules []admissionregistrationv1beta1.NamedRuleWithOperations, attributes admission.Attributes) bool {
+	if len(namedRules) == 0 {
+		return true
+	}
+	for _, namedRule := range namedRules {
+		// v1beta1 Rule and RuleWithOperations are aliases of the v1 types.
+		matcher := rules.Matcher{Rule: namedRule.RuleWithOperations, Attr: attributes}
+		if matcher.Matches() {
+			return true
+		}
+	}
+	return false
+}
+
+// Kubernetes allows at most 64 match conditions per ValidatingAdmissionPolicy. Scope
+// matching lives on the binding, so it must not consume a match condition slot.
+func TestScopeDoesNotConsumeMatchConditions(t *testing.T) {
+	const maxMatchConditions = 64
+	userConditions := make([]schema.MatchCondition, 0, maxMatchConditions-len(AllMatchersV1Beta1()))
+	for i := 0; i < cap(userConditions); i++ {
+		userConditions = append(userConditions, schema.MatchCondition{Name: fmt.Sprintf("user-%d", i), Expression: "true"})
+	}
+	template := newInlineTestTemplate(&schema.Source{
+		FailurePolicy:   ptr.To("Fail"),
+		MatchConditions: userConditions,
+		Validations:     []schema.Validation{{Expression: "true"}},
+	})
+
+	policy, err := TemplateToPolicyDefinition(template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := len(policy.Spec.MatchConditions); got != maxMatchConditions {
+		t.Errorf("template mode: got %d match conditions, want %d", got, maxMatchConditions)
+	}
+
+	for _, scope := range []string{"Namespaced", "Cluster", "*"} {
+		t.Run(scope, func(t *testing.T) {
+			constraint := newTestConstraint("", nil, nil, &unstructured.Unstructured{})
+			if err := unstructured.SetNestedField(constraint.Object, scope, "spec", "match", "scope"); err != nil {
+				t.Fatal(err)
+			}
+			policy, err := ConstraintToPolicyDefinitionWithWebhookConfig(template, constraint, nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := len(policy.Spec.MatchConditions); got > maxMatchConditions {
+				t.Errorf("constraint mode: got %d match conditions, want at most %d", got, maxMatchConditions)
+			}
+			for _, condition := range userConditions {
+				if !slices.ContainsFunc(policy.Spec.MatchConditions, func(mc admissionregistrationv1beta1.MatchCondition) bool {
+					return mc.Name == condition.Name
+				}) {
+					t.Errorf("constraint mode: user match condition %q was dropped", condition.Name)
 				}
 			}
 		})
