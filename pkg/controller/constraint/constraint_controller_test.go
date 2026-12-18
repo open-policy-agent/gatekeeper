@@ -608,6 +608,59 @@ func TestPersistPodStatus(t *testing.T) {
 	}
 }
 
+// scopedV1beta1Binding returns a generated-style binding with label selectors and a
+// scope resource rule.
+func scopedV1beta1Binding(scope admissionregistrationv1beta1.ScopeType) *admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding {
+	return &admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-binding"},
+		Spec: admissionregistrationv1beta1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        "test-policy",
+			ValidationActions: []admissionregistrationv1beta1.ValidationAction{admissionregistrationv1beta1.Deny},
+			MatchResources: &admissionregistrationv1beta1.MatchResources{
+				ObjectSelector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": "b"}},
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+				ResourceRules: []admissionregistrationv1beta1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1beta1.RuleWithOperations{
+						Operations: []admissionregistrationv1beta1.OperationType{admissionregistrationv1beta1.OperationAll},
+						Rule: admissionregistrationv1beta1.Rule{
+							APIGroups:   []string{"*"},
+							APIVersions: []string{"*"},
+							Resources:   []string{"*/*"},
+							Scope:       ptr.To(scope),
+						},
+					},
+				}},
+			},
+		},
+	}
+}
+
+// scopedV1Binding is the expected v1 conversion of scopedV1beta1Binding.
+func scopedV1Binding(scope admissionregistrationv1.ScopeType) *admissionregistrationv1.ValidatingAdmissionPolicyBinding {
+	return &admissionregistrationv1.ValidatingAdmissionPolicyBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-binding"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{
+			PolicyName:        "test-policy",
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+			MatchResources: &admissionregistrationv1.MatchResources{
+				ObjectSelector:    &metav1.LabelSelector{MatchLabels: map[string]string{"app": "b"}},
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}},
+				ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+					RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+						Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+						Rule: admissionregistrationv1.Rule{
+							APIGroups:   []string{"*"},
+							APIVersions: []string{"*"},
+							Resources:   []string{"*/*"},
+							Scope:       ptr.To(scope),
+						},
+					},
+				}},
+			},
+		},
+	}
+}
+
 func TestV1beta1ToV1(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -667,6 +720,16 @@ func TestV1beta1ToV1(t *testing.T) {
 				},
 			},
 			expectedError: nil,
+		},
+		{
+			name:        "resource rules carrying Namespaced scope with selectors",
+			v1beta1Obj:  scopedV1beta1Binding(admissionregistrationv1beta1.NamespacedScope),
+			expectedObj: scopedV1Binding(admissionregistrationv1.NamespacedScope),
+		},
+		{
+			name:        "resource rules carrying Cluster scope with selectors",
+			v1beta1Obj:  scopedV1beta1Binding(admissionregistrationv1beta1.ClusterScope),
+			expectedObj: scopedV1Binding(admissionregistrationv1.ClusterScope),
 		},
 		{
 			name: "unrecognized enforcement action",
@@ -1412,6 +1475,57 @@ func TestManageVAPB_PerConstraintModeParameterUpdateOnlyUpdatesVAP(t *testing.T)
 	}
 	if !strings.Contains(policy.Spec.Variables[1].Expression, "second") {
 		t.Fatalf("params expression = %q, want updated value", policy.Spec.Variables[1].Expression)
+	}
+}
+
+// Scope lives on the binding, so changing only spec.match.scope must rewrite the binding
+// and leave the VAP untouched, in both generation modes.
+func TestManageVAPB_ScopeUpdateOnlyUpdatesBinding(t *testing.T) {
+	for _, mode := range []VAPGenerationMode{VAPGenerationModeTemplate, VAPGenerationModeConstraint} {
+		t.Run(string(mode), func(t *testing.T) {
+			configureVAP(t, vapTestConfig{
+				apiEnabled:          ptr.To(true),
+				defaultGenerateVAP:  ptr.To(true),
+				defaultGenerateVAPB: ptr.To(true),
+				generationMode:      ptr.To(mode),
+			})
+			ct := makeUnitCELTemplate()
+			// Template mode waits until the template controller unblocks binding generation.
+			ct.SetAnnotations(map[string]string{VAPBGenerationAnnotation: VAPBGenerationUnblocked})
+			instance := makeUnitConstraint()
+			r, reader, writer, _ := newConstraintUnitReconciler(t, ct, instance)
+			if mode == VAPGenerationModeTemplate {
+				// The binding is written only once the shared policy is current.
+				reader.objects[types.NamespacedName{Name: transform.GetTemplateVAPName(instance.GetKind())}] = makeUnitTemplateVAP(t, ct, &admissionregistrationv1.SchemeGroupVersion)
+			}
+			bindingKey := types.NamespacedName{Name: transform.GetVAPBindingName(instance.GetKind(), instance.GetName())}
+
+			for i, scope := range []string{"Namespaced", "Cluster"} {
+				if err := unstructured.SetNestedField(instance.Object, scope, "spec", "match", "scope"); err != nil {
+					t.Fatal(err)
+				}
+				writer.updatedObjects = nil
+				if _, err := r.manageVAPB(context.Background(), util.Dryrun, instance, &constraintstatusv1beta1.ConstraintPodStatus{}); err != nil {
+					t.Fatal(err)
+				}
+				if i > 0 {
+					if len(writer.updatedObjects) != 1 {
+						t.Fatalf("updated objects = %d, want only the binding", len(writer.updatedObjects))
+					}
+					if _, ok := writer.updatedObjects[0].(*admissionregistrationv1.ValidatingAdmissionPolicyBinding); !ok {
+						t.Fatalf("updated object = %T, want VAPBinding", writer.updatedObjects[0])
+					}
+				}
+				binding, ok := reader.objects[bindingKey].(*admissionregistrationv1.ValidatingAdmissionPolicyBinding)
+				if !ok {
+					t.Fatalf("binding %s not found after reconciling scope %s", bindingKey.Name, scope)
+				}
+				rules := binding.Spec.MatchResources.ResourceRules
+				if len(rules) != 1 || rules[0].Scope == nil || string(*rules[0].Scope) != scope {
+					t.Fatalf("binding resource rules = %+v, want one rule with scope %s", rules, scope)
+				}
+			}
+		})
 	}
 }
 
