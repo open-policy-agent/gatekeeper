@@ -1101,6 +1101,22 @@ func v1beta1ToV1(v1beta1Obj *admissionregistrationv1beta1.ValidatingAdmissionPol
 		if v1beta1Obj.Spec.MatchResources.NamespaceSelector != nil {
 			obj.Spec.MatchResources.NamespaceSelector = v1beta1Obj.Spec.MatchResources.NamespaceSelector
 		}
+		// Resource rules carry the constraint's match scope.
+		for i := range v1beta1Obj.Spec.MatchResources.ResourceRules {
+			rule := &v1beta1Obj.Spec.MatchResources.ResourceRules[i]
+			obj.Spec.MatchResources.ResourceRules = append(obj.Spec.MatchResources.ResourceRules, admissionregistrationv1.NamedRuleWithOperations{
+				ResourceNames: append([]string(nil), rule.ResourceNames...),
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{
+					Operations: append([]admissionregistrationv1.OperationType(nil), rule.Operations...),
+					Rule: admissionregistrationv1.Rule{
+						APIGroups:   append([]string(nil), rule.APIGroups...),
+						APIVersions: append([]string(nil), rule.APIVersions...),
+						Resources:   append([]string(nil), rule.Resources...),
+						Scope:       rule.Scope,
+					},
+				},
+			})
+		}
 	}
 
 	return obj, nil

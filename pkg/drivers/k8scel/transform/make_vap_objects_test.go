@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,10 +22,12 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	rschema "k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apiserver/pkg/admission"
 	"k8s.io/apiserver/pkg/admission/plugin/cel"
 	"k8s.io/apiserver/pkg/admission/plugin/webhook"
 	"k8s.io/apiserver/pkg/admission/plugin/webhook/matchconditions"
 	namespacematcher "k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/namespace"
+	"k8s.io/apiserver/pkg/admission/plugin/webhook/predicates/rules"
 	"k8s.io/apiserver/pkg/cel/environment"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
@@ -1994,6 +1997,320 @@ func TestAppendWebhookMatchConditions(t *testing.T) {
 				if !foundWebhook {
 					t.Error("expected webhook condition but not found")
 				}
+			}
+		})
+	}
+}
+
+func TestConstraintToBindingScope(t *testing.T) {
+	type target struct {
+		name        string
+		group       string
+		version     string
+		kind        string
+		resource    string
+		subresource string
+		namespace   string
+	}
+	configMap := target{name: "configmap", version: "v1", kind: "ConfigMap", resource: "configmaps", namespace: "somens"}
+	podStatus := target{name: "pod_status", version: "v1", kind: "Pod", resource: "pods", subresource: "status", namespace: "somens"}
+	deployment := target{name: "deployment", group: "apps", version: "v1", kind: "Deployment", resource: "deployments", namespace: "somens"}
+	clusterRole := target{name: "clusterrole", group: "rbac.authorization.k8s.io", version: "v1", kind: "ClusterRole", resource: "clusterroles"}
+	clusterCustom := target{name: "cluster_custom", group: "example.com", version: "v1alpha1", kind: "XThing", resource: "xthings"}
+	// The API server sets the request namespace to the name of a Namespace object.
+	namespaceObject := target{name: "namespace", version: "v1", kind: "Namespace", resource: "namespaces", namespace: "somens"}
+	// A namespaced custom resource that happens to be called Namespace is not a core Namespace.
+	customNamespace := target{name: "custom_namespace", group: "example.com", version: "v1", kind: "Namespace", resource: "namespaces", namespace: "somens"}
+	targets := []target{configMap, podStatus, deployment, clusterRole, clusterCustom, namespaceObject, customNamespace}
+
+	all := map[string]bool{}
+	for _, tgt := range targets {
+		all[tgt.name] = true
+	}
+	namespacedOnly := map[string]bool{configMap.name: true, podStatus.name: true, deployment.name: true, customNamespace.name: true}
+	clusterOnly := map[string]bool{clusterRole.name: true, clusterCustom.name: true, namespaceObject.name: true}
+
+	tests := []struct {
+		name      string
+		scope     interface{}
+		setScope  bool
+		wantScope *admissionregistrationv1beta1.ScopeType
+		wantErr   error
+		matches   map[string]bool
+	}{
+		{name: "no scope", matches: all},
+		{name: "null scope", scope: nil, setScope: true, matches: all},
+		{name: "wildcard", scope: "*", setScope: true, matches: all},
+		{name: "unknown scope", scope: "namespaced", setScope: true, matches: all},
+		{name: "non-string scope", scope: int64(1), setScope: true, wantErr: ErrBadMatchScope},
+		{name: "Namespaced", scope: "Namespaced", setScope: true, wantScope: ptr.To(admissionregistrationv1beta1.NamespacedScope), matches: namespacedOnly},
+		{name: "Cluster", scope: "Cluster", setScope: true, wantScope: ptr.To(admissionregistrationv1beta1.ClusterScope), matches: clusterOnly},
+	}
+
+	bindingFuncs := map[string]func(*unstructured.Unstructured, []string) (*admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding, error){
+		"template":   ConstraintToBinding,
+		"constraint": ConstraintToInlinedBinding,
+	}
+	operations := []admission.Operation{admission.Create, admission.Update, admission.Delete, admission.Connect}
+
+	// --sync-vap-enforcement-scope controls inheritance from the webhook and Config,
+	// not the constraint's own scope, so the binding must not depend on it.
+	originalSync := *SyncVAPScope
+	t.Cleanup(func() { *SyncVAPScope = originalSync })
+
+	for _, syncScope := range []bool{true, false} {
+		for _, test := range tests {
+			for mode, toBinding := range bindingFuncs {
+				t.Run(fmt.Sprintf("sync=%t/%s/%s", syncScope, mode, test.name), func(t *testing.T) {
+					*SyncVAPScope = syncScope
+					constraint := newTestConstraint("", nil, nil, &unstructured.Unstructured{})
+					if test.setScope {
+						if err := unstructured.SetNestedField(constraint.Object, test.scope, "spec", "match", "scope"); err != nil {
+							t.Fatal(err)
+						}
+					}
+					binding, err := toBinding(constraint, []string{"deny"})
+					if !errors.Is(err, test.wantErr) {
+						t.Fatalf("got error %v, want %v", err, test.wantErr)
+					}
+					if test.wantErr != nil {
+						return
+					}
+
+					rules := binding.Spec.MatchResources.ResourceRules
+					if test.wantScope == nil {
+						if len(rules) != 0 {
+							t.Fatalf("expected no resource rules, got %+v", rules)
+						}
+					} else if want := scopedResourceRules(*test.wantScope); !reflect.DeepEqual(rules, want) {
+						// Only the scope may narrow the binding; everything else must stay a wildcard.
+						t.Fatalf("got resource rules %+v, want %+v", rules, want)
+					}
+
+					for _, tgt := range targets {
+						for _, operation := range operations {
+							attributes := admission.NewAttributesRecord(nil, nil,
+								rschema.GroupVersionKind{Group: tgt.group, Version: tgt.version, Kind: tgt.kind}, tgt.namespace, "somename",
+								rschema.GroupVersionResource{Group: tgt.group, Version: tgt.version, Resource: tgt.resource}, tgt.subresource,
+								operation, nil, false, nil)
+							if got := bindingRulesMatch(rules, attributes); got != test.matches[tgt.name] {
+								t.Errorf("%s/%s: binding matches = %v, want %v", tgt.name, operation, got, test.matches[tgt.name])
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+// scopedResourceRules is the binding rule expected for a Namespaced or Cluster scope.
+func scopedResourceRules(scope admissionregistrationv1beta1.ScopeType) []admissionregistrationv1beta1.NamedRuleWithOperations {
+	return []admissionregistrationv1beta1.NamedRuleWithOperations{{
+		RuleWithOperations: admissionregistrationv1beta1.RuleWithOperations{
+			Operations: []admissionregistrationv1beta1.OperationType{admissionregistrationv1beta1.OperationAll},
+			Rule: admissionregistrationv1beta1.Rule{
+				APIGroups:   []string{"*"},
+				APIVersions: []string{"*"},
+				Resources:   []string{"*/*"},
+				Scope:       ptr.To(scope),
+			},
+		},
+	}}
+}
+
+// Scope rules are added to the binding's MatchResources, so they must not replace the
+// label selectors copied from the constraint.
+func TestConstraintToBindingScopeKeepsSelectors(t *testing.T) {
+	namespaceSelector := &metav1.LabelSelector{MatchLabels: map[string]string{"team": "a"}}
+	objectSelector := &metav1.LabelSelector{MatchLabels: map[string]string{"app": "b"}}
+	for mode, toBinding := range map[string]func(*unstructured.Unstructured, []string) (*admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding, error){
+		"template":   ConstraintToBinding,
+		"constraint": ConstraintToInlinedBinding,
+	} {
+		t.Run(mode, func(t *testing.T) {
+			constraint := newTestConstraint("", namespaceSelector, objectSelector, &unstructured.Unstructured{})
+			if err := unstructured.SetNestedField(constraint.Object, "Namespaced", "spec", "match", "scope"); err != nil {
+				t.Fatal(err)
+			}
+			binding, err := toBinding(constraint, []string{"deny"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := &admissionregistrationv1beta1.MatchResources{
+				NamespaceSelector: namespaceSelector,
+				ObjectSelector:    objectSelector,
+				ResourceRules:     scopedResourceRules(admissionregistrationv1beta1.NamespacedScope),
+			}
+			if !reflect.DeepEqual(binding.Spec.MatchResources, want) {
+				t.Fatalf("got match resources %+v, want %+v", binding.Spec.MatchResources, want)
+			}
+		})
+	}
+}
+
+// The API server requires a request to match both the policy's match constraints and
+// the binding's resource rules, so the wildcard operations on the binding must not
+// widen a policy limited to CREATE.
+func TestScopedBindingIntersectsPolicyOperations(t *testing.T) {
+	template := newInlineTestTemplate(&schema.Source{
+		FailurePolicy: ptr.To("Fail"),
+		Validations:   []schema.Validation{{Expression: "true"}},
+	})
+	template.Spec.Targets[0].Operations = []admissionregistrationv1.OperationType{admissionregistrationv1.Create}
+	config := &webhookconfigcache.WebhookMatchingConfig{
+		Rules: []admissionregistrationv1.RuleWithOperations{{
+			Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.OperationAll},
+			Rule:       admissionregistrationv1.Rule{APIGroups: []string{"*"}, APIVersions: []string{"*"}, Resources: []string{"*"}},
+		}},
+	}
+	constraint := newTestConstraint("", nil, nil, &unstructured.Unstructured{})
+	if err := unstructured.SetNestedField(constraint.Object, "Namespaced", "spec", "match", "scope"); err != nil {
+		t.Fatal(err)
+	}
+
+	templatePolicy, err := TemplateToPolicyDefinitionWithWebhookConfig(template, config, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	constraintPolicy, err := ConstraintToPolicyDefinitionWithWebhookConfig(template, constraint, config, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	templateBinding, err := ConstraintToBinding(constraint, []string{"deny"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	constraintBinding, err := ConstraintToInlinedBinding(constraint, []string{"deny"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	configMap := rschema.GroupVersionResource{Version: "v1", Resource: "configmaps"}
+	clusterRole := rschema.GroupVersionResource{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "clusterroles"}
+	tests := []struct {
+		name      string
+		resource  rschema.GroupVersionResource
+		namespace string
+		operation admission.Operation
+		want      bool
+	}{
+		{name: "namespaced CREATE", resource: configMap, namespace: "somens", operation: admission.Create, want: true},
+		{name: "namespaced UPDATE excluded by policy", resource: configMap, namespace: "somens", operation: admission.Update},
+		{name: "cluster-scoped CREATE excluded by binding", resource: clusterRole, operation: admission.Create},
+	}
+	for mode, pair := range map[string]struct {
+		policy  *admissionregistrationv1beta1.ValidatingAdmissionPolicy
+		binding *admissionregistrationv1beta1.ValidatingAdmissionPolicyBinding
+	}{
+		"template":   {templatePolicy, templateBinding},
+		"constraint": {constraintPolicy, constraintBinding},
+	} {
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s/%s", mode, test.name), func(t *testing.T) {
+				attributes := admission.NewAttributesRecord(nil, nil,
+					rschema.GroupVersionKind{Group: test.resource.Group, Version: test.resource.Version, Kind: "Thing"}, test.namespace, "somename",
+					test.resource, "", test.operation, nil, false, nil)
+				got := bindingRulesMatch(pair.policy.Spec.MatchConstraints.ResourceRules, attributes) &&
+					bindingRulesMatch(pair.binding.Spec.MatchResources.ResourceRules, attributes)
+				if got != test.want {
+					t.Errorf("policy and binding match = %v, want %v", got, test.want)
+				}
+			})
+		}
+	}
+}
+
+// bindingRulesMatch mirrors how the API server evaluates a binding's resource rules:
+// empty rules match everything, otherwise any matching rule selects the request.
+func bindingRulesMatch(namedRules []admissionregistrationv1beta1.NamedRuleWithOperations, attributes admission.Attributes) bool {
+	if len(namedRules) == 0 {
+		return true
+	}
+	for i := range namedRules {
+		// v1beta1 Rule and RuleWithOperations are aliases of the v1 types.
+		matcher := rules.Matcher{Rule: namedRules[i].RuleWithOperations, Attr: attributes}
+		if matcher.Matches() {
+			return true
+		}
+	}
+	return false
+}
+
+// Kubernetes allows at most 64 match conditions per ValidatingAdmissionPolicy. Scope
+// matching lives on the binding, so it must not consume a match condition slot.
+func TestScopeDoesNotConsumeMatchConditions(t *testing.T) {
+	const (
+		maxMatchConditions = 64
+		// Before scope support, 60 user conditions plus the 4 standard matchers filled a
+		// policy exactly. Pinned on purpose: deriving it from AllMatchersV1Beta1() would
+		// hide a matcher that consumes a slot again.
+		numUserConditions = 60
+	)
+	userConditions := make([]schema.MatchCondition, 0, numUserConditions)
+	for i := 0; i < numUserConditions; i++ {
+		// Distinct expressions so a swapped or rewritten condition is detected.
+		userConditions = append(userConditions, schema.MatchCondition{Name: fmt.Sprintf("user-%d", i), Expression: fmt.Sprintf("%d >= 0", i)})
+	}
+	template := newInlineTestTemplate(&schema.Source{
+		FailurePolicy:   ptr.To("Fail"),
+		MatchConditions: userConditions,
+		Validations:     []schema.Validation{{Expression: "true"}},
+	})
+	// checkConditions asserts that every user condition survives unchanged and that the
+	// policy stays within the API server's limit.
+	checkConditions := func(t *testing.T, mode string, conditions []admissionregistrationv1beta1.MatchCondition) {
+		t.Helper()
+		if len(conditions) > maxMatchConditions {
+			t.Errorf("%s: got %d match conditions, want at most %d", mode, len(conditions), maxMatchConditions)
+		}
+		for _, user := range userConditions {
+			want := admissionregistrationv1beta1.MatchCondition{Name: user.Name, Expression: user.Expression}
+			if !slices.Contains(conditions, want) {
+				t.Errorf("%s: user match condition %+v was dropped or changed", mode, want)
+			}
+		}
+	}
+
+	policy, err := TemplateToPolicyDefinition(template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkConditions(t, "template mode", policy.Spec.MatchConditions)
+
+	// Populate every translated match field so per-constraint specialization keeps all
+	// standard matchers and the policy is full, as in template mode.
+	newConstraint := func(scope string) *unstructured.Unstructured {
+		constraint := newTestConstraint("", nil, nil, &unstructured.Unstructured{})
+		match := map[string]interface{}{
+			"kinds":              []interface{}{map[string]interface{}{"apiGroups": []interface{}{""}, "kinds": []interface{}{"ConfigMap"}}},
+			"namespaces":         []interface{}{"somens"},
+			"excludedNamespaces": []interface{}{"otherns"},
+			"name":               "somename",
+		}
+		if scope != "" {
+			match["scope"] = scope
+		}
+		if err := unstructured.SetNestedMap(constraint.Object, match, "spec", "match"); err != nil {
+			t.Fatal(err)
+		}
+		return constraint
+	}
+	baseline, err := ConstraintToPolicyDefinitionWithWebhookConfig(template, newConstraint(""), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkConditions(t, "constraint mode baseline", baseline.Spec.MatchConditions)
+
+	for _, scope := range []string{"Namespaced", "Cluster", "*"} {
+		t.Run(scope, func(t *testing.T) {
+			policy, err := ConstraintToPolicyDefinitionWithWebhookConfig(template, newConstraint(scope), nil, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkConditions(t, "constraint mode", policy.Spec.MatchConditions)
+			if !reflect.DeepEqual(policy.Spec.MatchConditions, baseline.Spec.MatchConditions) {
+				t.Errorf("constraint mode: scope changed the match conditions\ngot  %+v\nwant %+v", policy.Spec.MatchConditions, baseline.Spec.MatchConditions)
 			}
 		})
 	}
