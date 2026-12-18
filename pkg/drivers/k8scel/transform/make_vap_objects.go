@@ -417,16 +417,17 @@ func constraintToBinding(constraint *unstructured.Unstructured, actions []string
 // The binding's resource rules are intersected with the policy's match constraints, so
 // every field except scope is a wildcard. "*/*" matches all resources and subresources;
 // the API server rejects it combined with other entries.
-// A missing, "*" or unrecognized scope returns no rules, which leaves the binding
-// unconstrained, matching the webhook behavior.
+// A missing, null, "*" or unrecognized scope string returns no rules, which leaves the
+// binding unconstrained, matching the webhook behavior. A non-string value is rejected,
+// as the webhook cannot decode it into the string-typed scope either.
 func scopeToResourceRules(constraint *unstructured.Unstructured) ([]admissionregistrationv1beta1.NamedRuleWithOperations, error) {
 	value, found, err := unstructured.NestedFieldNoCopy(constraint.Object, "spec", "match", "scope")
-	if err != nil || !found {
+	if err != nil || !found || value == nil {
 		return nil, err
 	}
 	scope, ok := value.(string)
 	if !ok {
-		return nil, nil
+		return nil, fmt.Errorf("%w: spec.match.scope must be a string, got %T", ErrBadMatchScope, value)
 	}
 
 	var ruleScope admissionregistrationv1beta1.ScopeType
