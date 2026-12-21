@@ -87,7 +87,9 @@ Please refer to [VAP/VAPB generation behavior](validating-admission-policy.md#po
 
 ###### Enforcing through Validating Admission Policy and using audit from Gatekeeper
 
-You want to utilize in-tree Validating Admission Policy for faster turn around time and only want to use audit operation from Gatekeeper to get information about violation resources on-cluster. Here is the constraint that users `vap.k8s.io` and `audit.gatekeeper.sh` enforcement points.
+With an unscoped `deny`, the validating webhook continues to enforce the constraint even when a VAP exists. To use Kubernetes for admission and Gatekeeper for audit, explicitly select `vap.k8s.io` and `audit.gatekeeper.sh` as shown below. Verify that the policy and binding are active before removing webhook enforcement. This configuration has no webhook backup for this constraint.
+
+The webhook can skip policy evaluation when it can determine that no installed webhook constraint or expansion template applies to the kind. Kubernetes still sends the webhook request.
 
 ```yaml
 apiVersion: constraints.gatekeeper.sh/v1beta1

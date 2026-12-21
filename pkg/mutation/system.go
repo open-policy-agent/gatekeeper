@@ -3,16 +3,20 @@ package mutation
 import (
 	"context"
 	"fmt"
+	"maps"
 	"reflect"
 	"sync"
 
 	"github.com/google/uuid"
 	"github.com/open-policy-agent/frameworks/constraint/pkg/externaldata"
 	"github.com/open-policy-agent/gatekeeper/v3/apis/mutations/unversioned"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/mutators/assignmeta"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/schema"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/pkg/errors"
+	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	runtimeschema "k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 )
 
@@ -162,9 +166,53 @@ func (s *System) GetConflicts(id types.ID) map[types.ID]bool {
 	return s.schemaDB.GetConflicts(id)
 }
 
+// HasCandidates checks whether a mutation could apply before the webhook
+// resolves the namespace. Unknown mutators still go through normal matching.
+func (s *System) HasCandidates(mutable *types.Mutable) bool {
+	if mutable == nil || mutable.Object == nil {
+		return true
+	}
+	return s.HasCandidatesForKind(mutable.Object.GroupVersionKind(), mutable.Operation)
+}
+
+// HasCandidatesForKind performs the same check before decoding the payload.
+func (s *System) HasCandidatesForKind(gvk runtimeschema.GroupVersionKind, operation admissionv1.Operation) bool {
+	s.mux.RLock()
+	defer s.mux.RUnlock()
+
+	if s.candidateMutators.hasGVKChangingMutators() {
+		return true
+	}
+	if gvk.Kind == "" || gvk.Version == "" {
+		return true
+	}
+	for _, id := range s.candidatesForOperation(gvk, operation) {
+		m, ok := s.mutatorsMap[id].(interface {
+			MatchesKind(runtimeschema.GroupVersionKind) bool
+		})
+		if !ok || m.MatchesKind(gvk) {
+			return true
+		}
+	}
+	return false
+}
+
 // Mutate applies the mutation in place to the given object. Returns
 // true if applying Mutators caused any changes to the object.
 func (s *System) Mutate(ctx context.Context, mutable *types.Mutable) (bool, error) {
+	changed, _, err := s.MutateWithMetadata(ctx, mutable)
+	return changed, err
+}
+
+// MetadataSnapshot holds the original keys when mutation can only add
+// labels and annotations. Existing values will never be modified.
+type MetadataSnapshot struct {
+	Labels, Annotations map[string]any
+}
+
+// MutateWithMetadata applies the same mutations as Mutate and returns an
+// optional snapshot for building a patch. A nil snapshot requires a full diff.
+func (s *System) MutateWithMetadata(ctx context.Context, mutable *types.Mutable) (bool, *MetadataSnapshot, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -174,7 +222,7 @@ func (s *System) Mutate(ctx context.Context, mutable *types.Mutable) (bool, erro
 
 	convergence := SystemConvergenceFalse
 
-	iterations, merr := s.mutate(ctx, mutable)
+	iterations, before, merr := s.mutate(ctx, mutable)
 	if merr == nil {
 		convergence = SystemConvergenceTrue
 	}
@@ -187,15 +235,35 @@ func (s *System) Mutate(ctx context.Context, mutable *types.Mutable) (bool, erro
 	}
 
 	mutated := iterations != 0 && merr == nil
-	return mutated, merr
+	return mutated, before, merr
 }
 
-// mutate runs all Mutators on obj. Returns the number of iterations required
-// to converge, and any error encountered attempting to run Mutators.
-func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, error) {
+// Only AssignMetadata can take this path. It requires the target key to be
+// absent, so no later rule can undo the addition. Decide while holding the
+// mutation lock and still iterate, since a new label may enable other rules.
+func (s *System) metadataSnapshot(mutable *types.Mutable, candidates []types.ID) *MetadataSnapshot {
+	if len(candidates) == 0 || s.mustTerminateMutators != 0 || *MutationAnnotationsEnabled {
+		return nil
+	}
+	for _, id := range candidates {
+		if _, ok := s.mutatorsMap[id].(*assignmeta.Mutator); !ok {
+			return nil
+		}
+	}
+	meta, ok := mutable.Object.Object["metadata"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	labels, _ := meta["labels"].(map[string]any)
+	annotations, _ := meta["annotations"].(map[string]any)
+	return &MetadataSnapshot{Labels: maps.Clone(labels), Annotations: maps.Clone(annotations)}
+}
+
+// mutate runs all Mutators on obj until convergence.
+func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, *MetadataSnapshot, error) {
 	maxIterations := len(s.orderedMutators.ids) + 1
 	if maxIterations == 1 {
-		return 0, nil
+		return 0, nil, nil
 	}
 
 	var mutationUUID uuid.UUID
@@ -215,8 +283,12 @@ func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, error
 	}
 	var allAppliedMutations [][]types.Mutator
 
+	candidateIDs := s.mutationCandidateIDs(mutable)
+	before := s.metadataSnapshot(mutable, candidateIDs)
 	for iteration := 1; iteration <= maxIterations; iteration++ {
-		candidateIDs := s.mutationCandidateIDs(mutable)
+		if iteration > 1 && before == nil {
+			candidateIDs = s.mutationCandidateIDs(mutable)
+		}
 		var appliedMutations []types.Mutator
 		var old *unstructured.Unstructured
 
@@ -229,11 +301,11 @@ func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, error
 			mutator := s.mutatorsMap[id]
 			matches, err := mutator.Matches(mutable)
 			if err != nil {
-				return iteration, matchesErr(err, mutator.ID(), mutable.Object)
+				return iteration, nil, matchesErr(err, mutator.ID(), mutable.Object)
 			}
 
 			if matches {
-				if old == nil {
+				if before == nil && old == nil {
 					old = unversioned.DeepCopyWithPlaceholders(mutable.Object)
 				}
 				mutated, err := mutator.Mutate(mutable)
@@ -241,22 +313,22 @@ func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, error
 					appliedMutations = append(appliedMutations, mutator)
 				}
 				if err != nil {
-					return iteration, mutateErr(err, getMutationUUID(), mutator.ID(), mutable.Object)
+					return iteration, nil, mutateErr(err, getMutationUUID(), mutator.ID(), mutable.Object)
 				}
 			}
 		}
 
-		if len(appliedMutations) == 0 || mutationObjectEqual(old, mutable.Object) {
+		if len(appliedMutations) == 0 || (before == nil && mutationObjectEqual(old, mutable.Object)) {
 			// If no mutations were applied, we can safely assume the object is
 			// identical to before.
 			if iteration == 1 {
-				return 0, nil
+				return 0, nil, nil
 			}
 
 			if s.mustTerminateMutators > 0 {
 				err := s.resolvePlaceholders(ctx, mutable.Object)
 				if err != nil {
-					return iteration, fmt.Errorf("failed to resolve external data placeholders: %w", err)
+					return iteration, nil, fmt.Errorf("failed to resolve external data placeholders: %w", err)
 				}
 			}
 
@@ -268,7 +340,7 @@ func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, error
 				mutationAnnotations(mutable.Object, allAppliedMutations, getMutationUUID())
 			}
 
-			return iteration, nil
+			return iteration, before, nil
 		}
 
 		if trackAppliedMutations {
@@ -280,7 +352,7 @@ func (s *System) mutate(ctx context.Context, mutable *types.Mutable) (int, error
 		logAppliedMutations("Mutation not converging", getMutationUUID(), original, allAppliedMutations, mutable.Source)
 	}
 
-	return maxIterations, fmt.Errorf("%w: mutation %s not converging for %s %s %s %s",
+	return maxIterations, nil, fmt.Errorf("%w: mutation %s not converging for %s %s %s %s",
 		ErrNotConverging,
 		getMutationUUID(),
 		mutable.Object.GroupVersionKind().Group,
@@ -318,7 +390,11 @@ func (s *System) mutationCandidateIDs(mutable *types.Mutable) []types.ID {
 		return s.orderedMutators.ids
 	}
 
-	if mutable.Operation == "" {
+	return s.candidatesForOperation(gvk, mutable.Operation)
+}
+
+func (s *System) candidatesForOperation(gvk runtimeschema.GroupVersionKind, operation admissionv1.Operation) []types.ID {
+	if operation == "" {
 		// Empty operation is used by non-admission mutation callers. The exact
 		// empty-operation semantics live in each mutator's Matches method, so the
 		// index only filters by GVK here.
@@ -327,7 +403,7 @@ func (s *System) mutationCandidateIDs(mutable *types.Mutable) []types.ID {
 
 	return s.candidateMutators.candidates(schema.Binding{
 		GVK:       gvk,
-		Operation: mutable.Operation,
+		Operation: operation,
 	})
 }
 
