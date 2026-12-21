@@ -102,7 +102,7 @@ func TestTemplateVAPCleanupRegisteredWithoutDiscovery(t *testing.T) {
 	transform.SetVapAPIEnabled(ptr.To(false))
 	manager, watchManager := testutils.SetupManager(t, cfg)
 	events := make(chan event.GenericEvent, 1024)
-	reconciler, err := newReconciler(manager, nil, watchManager, nil, events, events, nil, nil, nil)
+	reconciler, err := newReconciler(manager, nil, watchManager, nil, events, events, nil, nil, nil, nil)
 	require.NoError(t, err)
 	require.NotNil(t, reconciler.vapCleanup, "cleanup must be registered independently of startup discovery")
 	t.Cleanup(reconciler.vapCleanup.queue.ShutDown)
