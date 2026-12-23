@@ -400,7 +400,139 @@ func constraintToBinding(constraint *unstructured.Unstructured, actions []string
 		}
 		binding.Spec.MatchResources.NamespaceSelector = namespaceSelector
 	}
+
+	resourceRules, err := matchToResourceRules(constraint)
+	if err != nil {
+		return nil, err
+	}
+	binding.Spec.MatchResources.ResourceRules = resourceRules
 	return binding, nil
+}
+
+// matchToResourceRules translates spec.match.scope and the API groups of spec.match.kinds
+// into binding resource rules, so the API server skips requests the constraint can never
+// match before it evaluates any match condition or validation of the policy. Both filters
+// live on the binding instead of in match conditions so they do not consume one of the
+// policy's limited match condition slots.
+//
+// The rules are a superset of Gatekeeper's match: kind names are not translated, because
+// that would need a REST mapping from kinds to resources. The policy's match conditions
+// still check the exact kinds, so the result is unchanged and only fewer requests reach
+// CEL evaluation.
+//
+// The binding's resource rules are intersected with the policy's match constraints, so
+// versions, resources and operations are wildcards. "*/*" matches all resources and
+// subresources; the API server rejects it combined with other entries.
+// A constraint without a scope or group filter returns no rules, which leaves the binding
+// unconstrained, matching the webhook behavior.
+func matchToResourceRules(constraint *unstructured.Unstructured) ([]admissionregistrationv1beta1.NamedRuleWithOperations, error) {
+	scope, err := matchScope(constraint)
+	if err != nil {
+		return nil, err
+	}
+	groups, err := matchAPIGroups(constraint)
+	if err != nil {
+		return nil, err
+	}
+	if scope == nil && groups == nil {
+		return nil, nil
+	}
+	if scope == nil {
+		scope = ptr.To(admissionregistrationv1beta1.AllScopes)
+	}
+	if groups == nil {
+		groups = []string{"*"}
+	}
+
+	return []admissionregistrationv1beta1.NamedRuleWithOperations{
+		{
+			RuleWithOperations: admissionregistrationv1beta1.RuleWithOperations{
+				Operations: []admissionregistrationv1beta1.OperationType{admissionregistrationv1beta1.OperationAll},
+				Rule: admissionregistrationv1beta1.Rule{
+					APIGroups:   groups,
+					APIVersions: []string{"*"},
+					Resources:   []string{"*/*"},
+					Scope:       scope,
+				},
+			},
+		},
+	}, nil
+}
+
+// matchScope returns the rule scope for spec.match.scope, mirroring scopeMatch in
+// pkg/mutation/match. A missing, null, "*" or unrecognized scope string returns nil, which
+// matches every scope. A non-string value is rejected, as the webhook cannot decode it
+// into the string-typed scope either.
+func matchScope(constraint *unstructured.Unstructured) (*admissionregistrationv1beta1.ScopeType, error) {
+	value, found, err := unstructured.NestedFieldNoCopy(constraint.Object, "spec", "match", "scope")
+	if err != nil || !found || value == nil {
+		return nil, err
+	}
+	scope, ok := value.(string)
+	if !ok {
+		return nil, fmt.Errorf("%w: spec.match.scope must be a string, got %T", ErrBadMatchScope, value)
+	}
+
+	switch scope {
+	case string(admissionregistrationv1beta1.NamespacedScope):
+		return ptr.To(admissionregistrationv1beta1.NamespacedScope), nil
+	case string(admissionregistrationv1beta1.ClusterScope):
+		return ptr.To(admissionregistrationv1beta1.ClusterScope), nil
+	default:
+		return nil, nil
+	}
+}
+
+// matchAPIGroups returns the sorted union of the API groups in spec.match.kinds, mirroring
+// kindsMatch in pkg/mutation/match. It returns nil when the constraint matches every
+// group: no or empty kinds, or any entry whose apiGroups is missing, null, empty or
+// contains "*". The core group is kept as "". A value of the wrong type is rejected, as
+// the webhook cannot decode it either.
+func matchAPIGroups(constraint *unstructured.Unstructured) ([]string, error) {
+	value, found, err := unstructured.NestedFieldNoCopy(constraint.Object, "spec", "match", "kinds")
+	if err != nil || !found || value == nil {
+		return nil, err
+	}
+	entries, ok := value.([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("%w: spec.match.kinds must be a list, got %T", ErrBadMatchKinds, value)
+	}
+
+	// Keep validating after a wildcard entry, so a malformed later entry is still rejected.
+	allGroups := len(entries) == 0
+	groups := sets.New[string]()
+	for i, entry := range entries {
+		kinds, ok := entry.(map[string]interface{})
+		if !ok {
+			return nil, fmt.Errorf("%w: spec.match.kinds[%d] must be an object, got %T", ErrBadMatchKinds, i, entry)
+		}
+		rawGroups, ok := kinds["apiGroups"]
+		if !ok || rawGroups == nil {
+			allGroups = true
+			continue
+		}
+		apiGroups, ok := rawGroups.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("%w: spec.match.kinds[%d].apiGroups must be a list, got %T", ErrBadMatchKinds, i, rawGroups)
+		}
+		if len(apiGroups) == 0 {
+			allGroups = true
+		}
+		for _, rawGroup := range apiGroups {
+			group, ok := rawGroup.(string)
+			if !ok {
+				return nil, fmt.Errorf("%w: spec.match.kinds[%d].apiGroups must contain strings, got %T", ErrBadMatchKinds, i, rawGroup)
+			}
+			if group == "*" {
+				allGroups = true
+			}
+			groups.Insert(group)
+		}
+	}
+	if allGroups {
+		return nil, nil
+	}
+	return sets.List(groups), nil
 }
 
 func GetVAPBindingName(kind, constraintName string) string {
