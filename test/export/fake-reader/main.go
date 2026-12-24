@@ -35,13 +35,8 @@ func main() {
 	}
 	// The test reader uses delete mode for admission segments and retain mode for
 	// audit runs, so this flag also selects the filename class to consume.
-	info, err := os.Stat(root)
-	if err != nil {
-		log.Fatalf("failed to stat path: %v", err)
-	}
-	if !info.IsDir() {
-		log.Fatalf("path is not a directory")
-	}
+	// root may not exist yet if no export Connection has produced it; the
+	// retry loop below already treats that as a transient error.
 
 	lastAuditPath := ""
 	for {
