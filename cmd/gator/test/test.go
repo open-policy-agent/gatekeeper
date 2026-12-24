@@ -188,7 +188,8 @@ func rejectProviders(objs []*unstructured.Unstructured) error {
 }
 
 func formatOutput(flagOutput string, allResults []*test.GatorResult, stats []*instrumentation.StatsEntry) string {
-	var results []*test.GatorResult
+	// non-nil, so the JSON output is [] rather than null when there are no results
+	results := []*test.GatorResult{}
 	for _, result := range allResults {
 		if flagDenyOnly && !enforceableFailure(result) {
 			continue
