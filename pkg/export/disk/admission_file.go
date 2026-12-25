@@ -718,6 +718,9 @@ func scanAdmissionReadyFilesInDir(dir string, collector *admissionReadyFileColle
 				}
 				return infoErr
 			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
 			path := filepath.Join(dir, entry.Name())
 			collector.add(admissionReadyFile{
 				path:    path,
