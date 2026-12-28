@@ -23,6 +23,10 @@ spec:
         {{- include "gatekeeper.commonLabels" . | nindent 8 }}
     spec:
       restartPolicy: OnFailure
+      {{- if .Values.postUpgrade.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.postUpgrade.podSecurityContext | nindent 8 }}
+      {{- end }}
       {{- if .Values.postUpgrade.labelNamespace.image.pullSecrets }}
       imagePullSecrets:
       {{- .Values.postUpgrade.labelNamespace.image.pullSecrets | toYaml | nindent 12 }}

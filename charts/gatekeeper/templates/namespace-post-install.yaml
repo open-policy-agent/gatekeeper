@@ -25,6 +25,10 @@ spec:
         {{- include "gatekeeper.commonLabels" . | nindent 8 }}
     spec:
       restartPolicy: OnFailure
+      {{- if .Values.postInstall.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.postInstall.podSecurityContext | nindent 8 }}
+      {{- end }}
       {{- if .Values.postInstall.labelNamespace.priorityClassName }}
       priorityClassName: {{ .Values.postInstall.labelNamespace.priorityClassName }}
       {{- end }}
