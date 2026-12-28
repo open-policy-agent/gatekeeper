@@ -35,16 +35,22 @@ func main() {
 	}
 	// The test reader uses delete mode for admission segments and retain mode for
 	// audit runs, so this flag also selects the filename class to consume.
-	info, err := os.Stat(root)
-	if err != nil {
-		log.Fatalf("failed to stat path: %v", err)
-	}
-	if !info.IsDir() {
-		log.Fatalf("path is not a directory")
-	}
-
 	lastAuditPath := ""
 	for {
+		info, err := os.Stat(root)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Printf("failed to stat path %s: %v", root, err)
+			}
+			time.Sleep(defaultPollInterval)
+			continue
+		}
+		if !info.IsDir() {
+			log.Printf("path %s is not a directory", root)
+			time.Sleep(defaultPollInterval)
+			continue
+		}
+
 		path, err := findNextReadyFile(root, deleteAfterRead, lastAuditPath)
 		if err != nil {
 			log.Printf("ready file is not available, retrying: %v", err)
