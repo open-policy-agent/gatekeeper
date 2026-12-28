@@ -660,6 +660,33 @@ func TestScanAdmissionReadyFilesBoundsRemovalCandidates(t *testing.T) {
 	}
 }
 
+func TestAdmissionCleanupIgnoresSymlinkReadyFile(t *testing.T) {
+	path := t.TempDir()
+	topicDir := filepath.Join(path, "admission")
+	if err := os.MkdirAll(topicDir, 0o770); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	target := filepath.Join(t.TempDir(), "target.log")
+	if err := os.WriteFile(target, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	symlink := filepath.Join(topicDir, admissionFilePrefix+"invalid"+admissionReadyExtension)
+	if err := os.Symlink(target, symlink); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+
+	conn := connectionFromConfig(&connectionConfig{path: path, closedConnectionTTL: time.Minute})
+	conn.admission.limits.maxResults = 0
+	conn.admission.limits.maxTotalBytes = 8192
+	conn.admission.limits.fileTTL = 24 * time.Hour
+	if err := conn.cleanupAdmissionFiles(); err != nil {
+		t.Fatalf("cleanupAdmissionFiles() error = %v", err)
+	}
+	if info, err := os.Lstat(symlink); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink should remain untouched, info = %v, error = %v", info, err)
+	}
+}
+
 func TestAdmissionReadyFileCollectorKeepsOldestCandidatesRegardlessOfInputOrder(t *testing.T) {
 	fileCount := maxAdmissionFilesPerCleanup + 64
 	baseTime := time.Now().Add(-time.Hour)
