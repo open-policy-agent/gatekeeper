@@ -44,7 +44,11 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
-const groupDiscoveryPath = "/apis"
+const (
+	coreDiscoveryPath   = "/api"
+	coreV1DiscoveryPath = "/api/v1"
+	groupDiscoveryPath  = "/apis"
+)
 
 func TestAuditTriggerFeatureGate(t *testing.T) {
 	oldInterval, oldTrigger := *auditInterval, *enableAuditTrigger
@@ -407,7 +411,7 @@ func TestAuditResourceCoverage(t *testing.T) {
 				{name: "missing namespace", path: nsPath + "default", code: http.StatusNotFound, matchOnly: true},
 				{name: "one unavailable group", path: "/apis/batch/v1", code: http.StatusServiceUnavailable, legacyDiscovery: true, matchOnly: true, bestEffort: true},
 				{name: "partial discovery with policy error", path: "/apis/batch/v1", code: http.StatusServiceUnavailable, legacyDiscovery: true, matchOnly: true, reviewFailure: true},
-				{name: "no usable discovery", path: "/api/v1", code: http.StatusServiceUnavailable, legacyDiscovery: true, matchOnly: true},
+				{name: "no usable discovery", path: coreV1DiscoveryPath, code: http.StatusServiceUnavailable, legacyDiscovery: true, matchOnly: true},
 				{name: "total discovery outage", path: groupDiscoveryPath, code: http.StatusServiceUnavailable, matchOnly: true},
 				{name: "no readable kind", path: "/api/v1/configmaps", code: http.StatusForbidden, matchOnly: true},
 				{name: "forbidden continuation", path: "/api/v1/configmaps", code: http.StatusForbidden, matchOnly: true, nextPage: true},
@@ -800,7 +804,7 @@ type auditFaultTransport struct {
 
 func (rt *auditFaultTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	fault := rt.fault.Load()
-	if fault != nil && fault.legacyDiscovery && (req.URL.Path == "/api" || req.URL.Path == groupDiscoveryPath) {
+	if fault != nil && fault.legacyDiscovery && (req.URL.Path == coreDiscoveryPath || req.URL.Path == groupDiscoveryPath) {
 		// Exercise the supported legacy partial-discovery path on servers with aggregated discovery.
 		req = req.Clone(req.Context())
 		req.Header.Set("Accept", "application/json")

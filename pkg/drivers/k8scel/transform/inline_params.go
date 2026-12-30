@@ -440,20 +440,34 @@ func specializeKindSet(entry map[string]interface{}, field, subject string) (str
 	return subject + " in [" + strings.Join(values, ", ") + "]", true
 }
 
+// Build each predicate before inserting quoted user values. Replacing
+// object identifiers in the final expression could also rewrite a literal.
+func matchEither(predicate func(string) string) string {
+	return "(object != null && (" + predicate("object") + ")) || (oldObject != null && (" + predicate("oldObject") + "))"
+}
+
 func specializeNameMatch(value interface{}) (string, bool) {
 	name, ok := value.(string)
 	if !ok {
 		return "", false
 	}
-	pattern, ok := specializedGlobPattern(name)
-	if !ok {
-		return "", false
+	comparison := " == " + strconv.Quote(name)
+	if strings.Contains(name, "*") {
+		pattern, valid := specializedGlobPattern(name)
+		if !valid {
+			return "", false
+		}
+		comparison = ".matches(" + pattern + ")"
 	}
-	predicate := "has(obj.metadata.name) && string(obj.metadata.name).matches(" + pattern + ")"
-	if strings.HasSuffix(name, "*") {
-		predicate = "(has(obj.metadata.generateName) && obj.metadata.generateName != \"\" && string(obj.metadata.generateName).matches(" + pattern + ")) || (" + predicate + ")"
-	}
-	return "[object, oldObject].exists(obj, obj != null && (" + predicate + "))", true
+	return matchEither(func(obj string) string {
+		metadata := obj + ".metadata."
+		predicate := "has(" + metadata + "name) && string(" + metadata + "name)" + comparison
+		if strings.HasSuffix(name, "*") {
+			generated := metadata + "generateName"
+			predicate = "(has(" + generated + ") && " + generated + " != \"\" && string(" + generated + ")" + comparison + ") || (" + predicate + ")"
+		}
+		return predicate
+	}), true
 }
 
 func specializeNamespaceMatch(value interface{}, excluded bool) (string, bool) {
@@ -461,31 +475,54 @@ func specializeNamespaceMatch(value interface{}, excluded bool) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	clauses := make([]string, 0, len(namespaces))
-	patterns := make([]string, 0, len(namespaces))
+	var names, patterns []string
 	for _, item := range namespaces {
 		namespace, ok := item.(string)
 		if !ok {
 			return "", false
+		}
+		if !strings.Contains(namespace, "*") {
+			names = append(names, strconv.Quote(namespace))
+			continue
 		}
 		pattern, ok := specializedGlobPattern(namespace)
 		if !ok {
 			return "", false
 		}
 		patterns = append(patterns, pattern)
-		clauses = append(clauses, "string(obj.metadata.namespace).matches("+pattern+")")
 	}
-	predicate := "false"
-	if len(clauses) > 0 {
-		predicate = strings.Join(clauses, " || ")
+	predicate := func(obj string) string {
+		field := obj + ".metadata.namespace"
+		subject := "string(" + field + ")"
+		var clauses []string
+		switch len(names) {
+		case 0:
+		case 1:
+			clauses = append(clauses, subject+" == "+names[0])
+		default:
+			clauses = append(clauses, subject+" in ["+strings.Join(names, ", ")+"]")
+		}
+		if len(patterns) > 8 {
+			clauses = append(clauses, "["+strings.Join(patterns, ", ")+"].exists(pattern, "+subject+".matches(pattern))")
+		} else {
+			for _, pattern := range patterns {
+				clauses = append(clauses, subject+".matches("+pattern+")")
+			}
+		}
+		test := "false"
+		if len(clauses) > 0 {
+			test = strings.Join(clauses, " || ")
+		}
+		if excluded {
+			test = "!(" + test + ")"
+		}
+		return "!has(" + field + ") || " + field + " == \"\" ? true : (" + test + ")"
 	}
-	if len(patterns) > 8 {
-		predicate = "[" + strings.Join(patterns, ", ") + "].exists(pattern, string(obj.metadata.namespace).matches(pattern))"
+	// Keep a single copy of large selectors to stay within CEL size limits.
+	if len(namespaces) > 8 {
+		return "[object, oldObject].exists(obj, obj != null && (" + predicate("obj") + "))", true
 	}
-	if excluded {
-		predicate = "!(" + predicate + ")"
-	}
-	return "[object, oldObject].exists(obj, obj != null && (!has(obj.metadata.namespace) || obj.metadata.namespace == \"\" ? true : (" + predicate + ")))", true
+	return matchEither(predicate), true
 }
 
 func specializedGlobPattern(glob string) (string, bool) {

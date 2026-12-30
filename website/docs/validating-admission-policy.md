@@ -150,6 +150,31 @@ When the Kubernetes API server cannot resolve the Constraint resource referenced
 
 Set `--vap-generation-mode=constraint` or Helm value `vapGenerationMode: constraint` to generate one VAP and VAPBinding for each Constraint. Gatekeeper embeds `spec.parameters` in the generated VAP, omits the VAP `spec.paramKind`, and omits the VAPBinding `spec.paramRef`. This removes the kube-apiserver startup dependency on Constraint CRD discovery and parameter informer readiness. The default `template` mode preserves the existing shared VAP topology.
 
+With the chart's default webhook rules, the API server can skip unrelated requests before evaluating CEL. When every entry in `spec.match.kinds` lists explicit API groups, Gatekeeper narrows the generated policy's main resource rule to those groups. For supported core kinds such as Pods and Services, it also specifies the resource names. Custom resources keep a wildcard resource so the policy continues to work if a CRD is recreated with a different plural.
+
+This optimization requires `matchPolicy: Exact` and a single webhook rule with `*` for both API groups and main resources. Gatekeeper preserves the CEL kind check and the original scope of subresources. For example, an eviction uses the core `pods/eviction` endpoint with a `policy` group object.
+
+To evaluate several checks for one kind in a single VAP, put them in one template's `source.validations` list and use one Constraint. For example, the [required labels template](#policy-updates-to-add-vap-cel) above checks both label presence and format. This Constraint applies both checks to Pods and keeps a separate message for each failure.
+
+```yaml
+apiVersion: constraints.gatekeeper.sh/v1beta1
+kind: K8sRequiredLabels
+metadata:
+  name: pod-team-label
+spec:
+  enforcementAction: deny
+  match:
+    kinds:
+      - apiGroups: [""]
+        kinds: ["Pod"]
+  parameters:
+    labels:
+      - key: team
+        allowedRegex: "^[a-z]+$"
+```
+
+Group checks only when they share a scope, enforcement action, failure policy and lifecycle. Gatekeeper keeps independently managed Constraints separate so each can be updated or deleted independently.
+
 **Parameter visibility:** Embedded parameters are readable by any principal with `get`, `list`, or `watch` access to the generated ValidatingAdmissionPolicies, even if that principal cannot read the source Constraint kind. Owner references do not transfer the Constraint's RBAC restrictions to its VAP. Review VAP read permissions before enabling this mode, and do not put secrets, credentials, or other confidential values in Constraint parameters.
 
 **Generated expression size:** Before switching modes, verify that existing Constraints can be generated in a test cluster. Kubernetes' CEL parser limits each expression to 100,000 Unicode code points. Per-Constraint mode checks the encoded parameter expression and every specialized match condition, including fallback expressions, against that limit. Map keys, CEL syntax, and string escaping count toward the limit, so supported raw parameter and match-data sizes vary. A 100,000-character parameter string already exceeds the limit once encoded, and large namespace or kind lists can exceed it in generated match conditions. Oversized expressions are not truncated or automatically split. Shared-policy mode reads parameter and match data from the Constraint object rather than embedding it in generated CEL.

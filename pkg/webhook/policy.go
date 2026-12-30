@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -158,6 +159,8 @@ var _ admission.Handler = &validationHandler{}
 type validationHandler struct {
 	webhookHandler
 	opa                                     *constraintclient.Client
+	scope                                   atomic.Pointer[target.KindScope]
+	lastNamespace                           atomic.Pointer[namespaceOption]
 	mutationSystem                          *mutation.System
 	expansionSystem                         *expansion.System
 	admissionExporter                       admissionViolationExporter
@@ -774,7 +777,6 @@ func (h *validationHandler) validateProvider(req *admission.Request) (bool, erro
 	return false, nil
 }
 
-// traceSwitch returns true if a request should be traced.
 func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Request) (*rtypes.Responses, error) {
 	// if we have a maximum number of concurrent serving goroutines, try to acquire
 	// a lock and block until we succeed
@@ -789,6 +791,11 @@ func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Re
 		}
 	}
 
+	trace, dump := h.tracingLevel(ctx, req)
+	if !trace && !*logStatsAdmission && h.skipUnmatchedReview(ctx, req) {
+		return rtypes.NewResponses(), nil
+	}
+
 	review, err := h.createReviewForRequest(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create augmentedReview: %w", err)
@@ -799,7 +806,6 @@ func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Re
 		return nil, err
 	}
 
-	trace, dump := h.tracingLevel(ctx, req)
 	resp, err := h.review(ctx, review, review.Namespace, trace, dump)
 	if err != nil {
 		return nil, fmt.Errorf("error reviewing resource %s: %w", req.Name, err)
@@ -816,6 +822,43 @@ func (h *validationHandler) reviewRequest(ctx context.Context, req *admission.Re
 	}
 
 	return resp, nil
+}
+
+// Exclude only kinds outside the installed webhook policies. A generated VAP
+// does not imply the webhook is redundant: an unscoped constraint applies to both.
+func (h *validationHandler) skipUnmatchedReview(ctx context.Context, req *admission.Request) bool {
+	if (req.Operation != admissionv1.Create && req.Operation != admissionv1.Update) ||
+		req.Kind.Kind == "" || req.Kind.Version == "" || h.isGatekeeperResource(req) || h.expansionSystem == nil {
+		return false
+	}
+	scope := h.scope.Load()
+	if !scope.IsCurrent(h.opa) {
+		scope = target.InspectKindScope(ctx, h.opa, util.WebhookEnforcementPoint)
+		if scope == nil {
+			return false
+		}
+		h.scope.Store(scope)
+	}
+	gvk := schema.GroupVersionKind(req.Kind)
+	if scope.Matches(gvk) || h.expansionSystem.HasTemplatesForGVK(gvk) {
+		return false
+	}
+	if !scope.IsEmpty() {
+		// Matchers use either payload's actual kind, which can differ from
+		// req.Kind. Let normal review handle ambiguous or malformed input.
+		if len(req.Object.Raw) == 0 {
+			return false
+		}
+		for _, raw := range [][]byte{req.Object.Raw, req.OldObject.Raw} {
+			if raw == nil {
+				continue
+			}
+			if actual, ok := payloadKind(raw); !ok || actual != gvk {
+				return false
+			}
+		}
+	}
+	return scope.IsCurrent(h.opa)
 }
 
 func (h *validationHandler) expandRequest(req *admission.Request, review *target.AugmentedReview) ([]*expansion.Resultant, error) {
@@ -858,6 +901,31 @@ func (h *validationHandler) expandRequest(req *admission.Request, review *target
 	return resultants, nil
 }
 
+// Both drivers read the namespace map without modifying it. Keep only the
+// last conversion so the cache stays bounded even on multi-tenant clusters.
+// Each request still reads the current Namespace before looking here.
+type namespaceOption struct {
+	name     string
+	uid      types.UID
+	version  string
+	typeMeta metav1.TypeMeta
+	opt      reviews.ReviewOpt
+}
+
+func (h *validationHandler) namespaceOpt(ns *corev1.Namespace) reviews.ReviewOpt {
+	if ns == nil || ns.UID == "" || ns.ResourceVersion == "" {
+		return util.NamespaceReviewOpt(ns, h.log)
+	}
+	if last := h.lastNamespace.Load(); last != nil && last.uid == ns.UID && last.version == ns.ResourceVersion && last.name == ns.Name && last.typeMeta == ns.TypeMeta {
+		return last.opt
+	}
+	opt := util.NamespaceReviewOpt(ns, h.log)
+	if opt != nil {
+		h.lastNamespace.Store(&namespaceOption{name: ns.Name, uid: ns.UID, version: ns.ResourceVersion, typeMeta: ns.TypeMeta, opt: opt})
+	}
+	return opt
+}
+
 func (h *validationHandler) review(ctx context.Context, review interface{}, namespace *corev1.Namespace, trace bool, dump bool) (*rtypes.Responses, error) {
 	// Build review options
 	opts := []reviews.ReviewOpt{
@@ -867,7 +935,7 @@ func (h *validationHandler) review(ctx context.Context, review interface{}, name
 	}
 
 	// Add namespace option if available for CEL namespaceObject and Rego input.review.namespaceObject support
-	if opt := util.NamespaceReviewOpt(namespace, h.log); opt != nil {
+	if opt := h.namespaceOpt(namespace); opt != nil {
 		opts = append(opts, opt)
 	}
 

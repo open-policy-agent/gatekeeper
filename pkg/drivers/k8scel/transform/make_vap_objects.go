@@ -305,6 +305,7 @@ func ConstraintToPolicyDefinitionWithWebhookConfig(template *templates.Constrain
 	if err != nil {
 		return nil, err
 	}
+	specializeResourceRules(policy.Spec.MatchConstraints, constraint)
 	parameters, err := constraintParametersExpression(constraint)
 	if err != nil {
 		return nil, err

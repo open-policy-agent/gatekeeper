@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	celast "github.com/google/cel-go/common/ast"
+	"github.com/google/cel-go/common/operators"
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client/drivers"
 	"github.com/open-policy-agent/frameworks/constraint/pkg/client/reviews"
 	"github.com/open-policy-agent/frameworks/constraint/pkg/core/templates"
@@ -19,6 +22,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/logging"
 	"github.com/open-policy-agent/opa/storage"
 	admissionv1 "k8s.io/api/admission/v1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -65,10 +69,79 @@ type Driver struct {
 
 type validatorWrapper struct {
 	validator validating.Validator
+	cacheable bool
+	listPaths [][]string
+	params    map[string]*paramsCache
 }
 
 func (d *Driver) Name() string {
 	return pSchema.Name
+}
+
+// IsQueryCacheable reports whether a pass can be reused for unchanged inputs
+// and policy. Ignore can turn a transient evaluation error into a pass.
+func (d *Driver) IsQueryCacheable(_, kind string) bool {
+	d.mux.RLock()
+	defer d.mux.RUnlock()
+	v := d.validators[strings.ToLower(kind)]
+	return !d.gatherStats && v != nil && v.validator != nil && v.cacheable
+}
+
+// Map iteration order can change between evaluations of identical inputs.
+// Admit a single all() per expression over a direct object field, and check
+// its dynamic type at review time. Nested scopes can shadow the object name.
+func stableInputs(source *pSchema.Source) ([][]string, bool) {
+	env := environment.MustBaseEnvSet(environment.DefaultCompatibilityVersion()).StoredExpressionsEnv()
+	var paths [][]string
+	stable := func(expression string) bool {
+		parsed, issues := env.Parse(expression)
+		if issues.Err() != nil {
+			return false
+		}
+		var loop celast.ComprehensionExpr
+		multiple := false
+		celast.PreOrderVisit(parsed.NativeRep().Expr(), celast.NewExprVisitor(func(e celast.Expr) {
+			if e.Kind() == celast.ComprehensionKind {
+				multiple = loop != nil
+				loop = e.AsComprehension()
+			}
+		}))
+		if loop == nil {
+			return true
+		}
+		step := loop.LoopStep()
+		if multiple || step.Kind() != celast.CallKind || step.AsCall().FunctionName() != operators.LogicalAnd {
+			return false
+		}
+		var path []string
+		e := loop.IterRange()
+		for e.Kind() == celast.SelectKind {
+			path = append(path, e.AsSelect().FieldName())
+			e = e.AsSelect().Operand()
+		}
+		if len(path) == 0 || e.Kind() != celast.IdentKind || e.AsIdent() != "object" {
+			return false
+		}
+		slices.Reverse(path)
+		paths = append(paths, path)
+		return true
+	}
+	for _, variable := range source.Variables {
+		if !stable(variable.Expression) {
+			return nil, false
+		}
+	}
+	for _, condition := range source.MatchConditions {
+		if !stable(condition.Expression) {
+			return nil, false
+		}
+	}
+	for _, validation := range source.Validations {
+		if !stable(validation.Expression) || (validation.MessageExpression != "" && !stable(validation.MessageExpression)) {
+			return nil, false
+		}
+	}
+	return paths, true
 }
 
 func (d *Driver) AddTemplate(_ context.Context, ct *templates.ConstraintTemplate) error {
@@ -107,7 +180,10 @@ func (d *Driver) AddTemplate(_ context.Context, ct *templates.ConstraintTemplate
 	if err != nil {
 		return err
 	}
-	matcher := matchconditions.NewMatcher(filterCompiler.CompileCondition(matchAccessors, celVars, environment.StoredExpressions), failurePolicy, "validatingadmissionpolicy", "vap-matcher", ct.GetName())
+	var matcher matchconditions.Matcher
+	if len(matchAccessors) > 0 {
+		matcher = matchconditions.NewMatcher(filterCompiler.CompileCondition(matchAccessors, celVars, environment.StoredExpressions), failurePolicy, "validatingadmissionpolicy", "vap-matcher", ct.GetName())
+	}
 
 	validationAccessors, err := source.GetValidations()
 	if err != nil {
@@ -117,6 +193,11 @@ func (d *Driver) AddTemplate(_ context.Context, ct *templates.ConstraintTemplate
 	messageAccessors, err := source.GetMessageExpressions()
 	if err != nil {
 		return err
+	}
+	// A nil accessor reserves a validation's position. Drop the whole slice
+	// only when CEL can skip message evaluation for every validation.
+	if !slices.ContainsFunc(messageAccessors, func(a cel.ExpressionAccessor) bool { return a != nil }) {
+		messageAccessors = nil
 	}
 
 	validator := validating.NewValidator(
@@ -128,10 +209,19 @@ func (d *Driver) AddTemplate(_ context.Context, ct *templates.ConstraintTemplate
 		nil,
 	)
 
+	listPaths, stable := stableInputs(source)
 	d.mux.Lock()
 	defer d.mux.Unlock()
+	// Updates to the same template do not replay its Constraints.
+	params := make(map[string]*paramsCache)
+	if old := d.validators[ct.GetName()]; old != nil {
+		params = old.params
+	}
 	d.validators[ct.GetName()] = &validatorWrapper{
+		params:    params,
 		validator: validator,
+		cacheable: *failurePolicy == admissionregistrationv1.Fail && stable,
+		listPaths: listPaths,
 	}
 	return nil
 }
@@ -143,11 +233,27 @@ func (d *Driver) RemoveTemplate(_ context.Context, ct *templates.ConstraintTempl
 	return nil
 }
 
-func (d *Driver) AddConstraint(_ context.Context, _ *unstructured.Unstructured) error {
+func (d *Driver) AddConstraint(_ context.Context, constraint *unstructured.Unstructured) error {
+	if constraint == nil {
+		return nil
+	}
+	d.mux.Lock()
+	defer d.mux.Unlock()
+	if v := d.validators[strings.ToLower(constraint.GetKind())]; v != nil {
+		v.params[constraint.GetName()] = &paramsCache{}
+	}
 	return nil
 }
 
-func (d *Driver) RemoveConstraint(_ context.Context, _ *unstructured.Unstructured) error {
+func (d *Driver) RemoveConstraint(_ context.Context, constraint *unstructured.Unstructured) error {
+	if constraint == nil {
+		return nil
+	}
+	d.mux.Lock()
+	defer d.mux.Unlock()
+	if v := d.validators[strings.ToLower(constraint.GetKind())]; v != nil {
+		delete(v.params, constraint.GetName())
+	}
 	return nil
 }
 
@@ -175,6 +281,18 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 		return nil, errors.New("cannot convert review to ARGetter")
 	}
 	aRequest := arGetter.GetAdmissionRequest()
+	audit, _ := review.(auditObjectGetter)
+	var object, oldObject *unstructured.Unstructured
+	var namespace *corev1.Namespace
+	if audit != nil {
+		object, namespace = audit.GetAuditObject()
+	}
+	if object == nil {
+		audit = nil
+		if admission, ok := review.(admissionObjectGetter); ok {
+			object, oldObject, namespace = admission.GetAdmissionObjects()
+		}
+	}
 	// Gatekeeper sets Object to oldObject on DELETE requests
 	// however, Kubernetes does not do this for ValidatingAdmissionPolicy.
 	// in order for evaluation in both environments to behave identically,
@@ -182,18 +300,22 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 	// the "if DELETE Object == OldObject" behavior should use the
 	// `variables.anyObject` variable instead.
 	if aRequest.Operation == admissionv1.Delete {
+		// Other drivers may still need the target's original delete review.
+		request := *aRequest
+		aRequest = &request
 		aRequest.Object = runtime.RawExtension{}
+		object = nil
 	}
-	versionedAttr, err := transform.RequestToVersionedAttributes(aRequest)
+	versionedAttr, err := transform.RequestToVersionedAttributesWithObjects(aRequest, object, oldObject)
 	if err != nil {
 		return nil, err
 	}
 
-	// Convert namespace from map[string]interface{} to *corev1.Namespace once
-	// per review. This enables CEL expressions to access namespaceObject for
-	// namespace-based policies without paying a JSON round trip per constraint.
-	var namespace *corev1.Namespace
-	if cfg.Namespace != nil {
+	// The review option controls namespaceObject visibility even when audit
+	// supplied a typed namespace for matching.
+	if cfg.Namespace == nil {
+		namespace = nil
+	} else if namespace == nil {
 		namespace, err = mapToNamespace(cfg.Namespace)
 		if err != nil {
 			log.Error(err, "failed to convert namespace to corev1.Namespace, continuing without namespace")
@@ -218,7 +340,17 @@ func (d *Driver) Query(ctx context.Context, target string, constraints []*unstru
 			return nil, fmt.Errorf("nil validator for constraint template %v", strings.ToLower(constraint.GetKind()))
 		}
 
-		response := validator.Validate(ctx, versionedAttr.GetResource(), versionedAttr, constraint, namespace, celAPI.PerCallLimit, nil)
+		if audit != nil && object != nil {
+			for _, path := range wrappedValidator.listPaths {
+				value, _, _ := unstructured.NestedFieldNoCopy(object.Object, path...)
+				if _, ok := value.([]any); !ok {
+					audit.DisableAuditCache()
+					break
+				}
+			}
+		}
+		params := wrappedValidator.params[constraint.GetName()].get(constraint)
+		response := validator.Validate(ctx, versionedAttr.GetResource(), versionedAttr, params, namespace, celAPI.PerCallLimit, nil)
 
 		for _, decision := range response.Decisions {
 			if decision.Action == validating.ActionDeny {
@@ -266,6 +398,15 @@ func (d *Driver) GetDescriptionForStat(statName string) (string, error) {
 
 type ARGetter interface {
 	GetAdmissionRequest() *admissionv1.AdmissionRequest
+}
+
+type auditObjectGetter interface {
+	GetAuditObject() (*unstructured.Unstructured, *corev1.Namespace)
+	DisableAuditCache()
+}
+
+type admissionObjectGetter interface {
+	GetAdmissionObjects() (*unstructured.Unstructured, *unstructured.Unstructured, *corev1.Namespace)
 }
 
 type IsAdmissionGetter interface {

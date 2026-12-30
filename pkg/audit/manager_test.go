@@ -223,27 +223,6 @@ func processExcluderFor(ns []string) *process.Excluder {
 	return processExcluder
 }
 
-func Test_newNSCache(t *testing.T) {
-	tests := []struct {
-		name string
-		want *nsCache
-	}{
-		{
-			name: "test",
-			want: &nsCache{
-				cache: map[string]corev1.Namespace{},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := newNSCache(); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("newNSCache() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 func Test_truncateString(t *testing.T) {
 	type args struct {
 		str  string
@@ -686,12 +665,12 @@ func TestAuditResourcesSkipsUnmatchedKindBeforeCleanup(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		var response interface{}
 		switch r.URL.Path {
-		case "/api":
+		case coreDiscoveryPath:
 			response = metav1.APIVersions{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIVersions"},
 				Versions: []string{"v1"},
 			}
-		case "/api/v1":
+		case coreV1DiscoveryPath:
 			coreResourcesDiscovered.Store(true)
 			response = metav1.APIResourceList{
 				GroupVersion: "v1",
@@ -702,7 +681,7 @@ func TestAuditResourcesSkipsUnmatchedKindBeforeCleanup(t *testing.T) {
 					Verbs:      metav1.Verbs{"list"},
 				}},
 			}
-		case "/apis":
+		case groupDiscoveryPath:
 			response = metav1.APIGroupList{
 				TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "APIGroupList"},
 			}
@@ -745,53 +724,38 @@ func TestAuditResourcesSkipsUnmatchedKindBeforeCleanup(t *testing.T) {
 	require.NoError(t, err, "cache cleanup ran for unmatched ConfigMap")
 }
 
-func Test_readUnstructured(t *testing.T) {
-	am := Manager{}
-
-	t.Run("Test case 1: invalid JSON", func(t *testing.T) {
-		_, err := am.readUnstructured([]byte("invalid json"))
-		if err == nil {
-			t.Errorf("Expected error when input is invalid JSON, got nil")
-		}
-	})
-
-	t.Run("Test case 2: valid JSON", func(t *testing.T) {
-		jsonBytes := []byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"my-namespace"}}
-		`)
-		u, err := am.readUnstructured(jsonBytes)
-		if err != nil {
-			t.Errorf("Unexpected error when input is valid JSON: %v", err)
-		}
-		if u.GetName() != "my-namespace" {
-			t.Errorf("Expected name to be 'my-namespace', got %s", u.GetName())
-		}
-	})
-}
-
-func Test_readUnstructuredList(t *testing.T) {
-	am := Manager{}
-
-	t.Run("batched objects", func(t *testing.T) {
-		jsonBytes := []byte(`[
+func TestReadSpool(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		data string
+		want []string
+	}{
+		{"batch", `[
 			{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"namespace-a"}},
 			{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"namespace-b"}}
-		]`)
-
-		items, err := am.readUnstructuredList(jsonBytes)
-		require.NoError(t, err)
-		require.Len(t, items, 2)
-		require.Equal(t, "namespace-a", items[0].GetName())
-		require.Equal(t, "namespace-b", items[1].GetName())
-	})
-
-	t.Run("single object fallback", func(t *testing.T) {
-		jsonBytes := []byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"my-namespace"}}`)
-
-		items, err := am.readUnstructuredList(jsonBytes)
-		require.NoError(t, err)
-		require.Len(t, items, 1)
-		require.Equal(t, "my-namespace", items[0].GetName())
-	})
+		]`, []string{"namespace-a", "namespace-b"}},
+		{"single object", ` {"apiVersion":"v1","kind":"Namespace","metadata":{"name":"my-namespace"}}`, []string{"my-namespace"}},
+		{"invalid", "invalid json", nil},
+		{"trailing", "[] true", nil},
+		{"truncated", "[", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := path.Join(t.TempDir(), auditObjectsFile)
+			require.NoError(t, os.WriteFile(file, []byte(tc.data), 0o600))
+			var names []string
+			err := readSpool(t.Context(), file, func(raw json.RawMessage) {
+				obj, _, err := decodeItem(raw, corev1.SchemeGroupVersion.WithKind("Namespace"))
+				require.NoError(t, err)
+				names = append(names, obj.GetName())
+			})
+			if tc.want == nil {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, names)
+		})
+	}
 }
 
 func Test_reviewObjectsBatchedSpoolMatchesPerObjectSpool(t *testing.T) {
@@ -826,7 +790,7 @@ func TestReviewObjectsPropagatesFailures(t *testing.T) {
 			case "policy review":
 				am.opa = auditClientWithoutAuditEnforcementPoint(t)
 			}
-			err := am.reviewObjects(context.Background(), "Pod", 1, newNSCache(), &objectReviewCoverage{},
+			err := am.reviewObjects(context.Background(), corev1.SchemeGroupVersion.WithKind("Pod"), 1, am.newReviewRun(), &objectReviewCoverage{},
 				map[util.KindVersionName]*LimitQueue{}, map[util.KindVersionName]int64{},
 				map[util.EnforcementAction]int64{}, "test", &auditExportPublishingState{})
 			require.Error(t, err)
@@ -968,7 +932,7 @@ func runReviewObjectsSpool(t *testing.T, objects []unstructured.Unstructured, ba
 	totalViolationsPerEnforcementAction := map[util.EnforcementAction]int64{}
 	auditExportPublishingState := &auditExportPublishingState{Errors: map[string]error{}}
 
-	require.NoError(t, am.reviewObjects(context.Background(), kind, 1, newNSCache(), &objectReviewCoverage{}, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, "test-timestamp", auditExportPublishingState))
+	require.NoError(t, am.reviewObjects(context.Background(), corev1.SchemeGroupVersion.WithKind(kind), 1, am.newReviewRun(), &objectReviewCoverage{}, updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction, "test-timestamp", auditExportPublishingState))
 
 	return summarizeReviewObjects(updateLists, totalViolationsPerConstraint, totalViolationsPerEnforcementAction)
 }
@@ -1835,4 +1799,10 @@ func TestNewRejectsMissingExportSystemWhenExportEnabled(t *testing.T) {
 
 	_, err := New(nil, &Dependencies{ExportSystem: nil})
 	require.Error(t, err)
+}
+
+func (am *Manager) writeUnstructuredList(directory string, objects []unstructured.Unstructured) error {
+	return am.writePage(directory, schema.GroupVersionKind{}, &auditPage{
+		UnstructuredList: unstructured.UnstructuredList{Items: objects},
+	})
 }
