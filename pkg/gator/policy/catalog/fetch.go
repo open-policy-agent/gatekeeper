@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -54,22 +55,27 @@ type HTTPFetcher struct {
 
 // NewHTTPFetcher creates a new HTTPFetcher with the given timeout.
 func NewHTTPFetcher(timeout time.Duration) *HTTPFetcher {
-	return &HTTPFetcher{
-		client: &http.Client{
-			Timeout: timeout,
-		},
-	}
+	return NewHTTPFetcherWithBaseURL(timeout, "")
 }
 
 // NewHTTPFetcherWithBaseURL creates an HTTPFetcher with a preset base URL.
 // Use this when the catalog is loaded from cache but content needs to be fetched.
 func NewHTTPFetcherWithBaseURL(timeout time.Duration, baseURL string) *HTTPFetcher {
-	return &HTTPFetcher{
-		client: &http.Client{
-			Timeout: timeout,
-		},
+	f := &HTTPFetcher{
 		baseURL: baseURL,
 	}
+	f.client = &http.Client{
+		Timeout:       timeout,
+		CheckRedirect: f.checkRedirect,
+	}
+	return f
+}
+
+func (f *HTTPFetcher) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return f.validateHTTPScheme(req.URL)
 }
 
 // SetInsecure allows fetching over plain HTTP (not recommended for production).
@@ -88,12 +94,18 @@ func (f *HTTPFetcher) SetBaseURL(baseURL string) {
 
 // validateScheme checks if the URL scheme is allowed.
 func (f *HTTPFetcher) validateScheme(u *url.URL) error {
+	if u.Scheme == fileScheme {
+		return nil
+	}
+	return f.validateHTTPScheme(u)
+}
+
+func (f *HTTPFetcher) validateHTTPScheme(u *url.URL) error {
 	f.mu.RLock()
 	insecure := f.insecure
 	f.mu.RUnlock()
 
-	// Allow file:// and https://
-	if u.Scheme == fileScheme || u.Scheme == "https" {
+	if u.Scheme == "https" {
 		return nil
 	}
 	// Allow http:// only if insecure mode is enabled
@@ -144,6 +156,12 @@ func (f *HTTPFetcher) FetchContent(ctx context.Context, contentPath string) ([]b
 		return nil, fmt.Errorf("parsing content path: %w", err)
 	}
 
+	// Reject protocol-relative URLs (e.g. //host/path) so relative content paths
+	// cannot unexpectedly redirect requests to another host.
+	if u.Scheme == "" && u.Host != "" {
+		return nil, fmt.Errorf("protocol-relative content path is not allowed: %s", contentPath)
+	}
+
 	// If it has a scheme, validate and fetch directly
 	if u.Scheme != "" {
 		if err := f.validateScheme(u); err != nil {
@@ -182,6 +200,13 @@ func (f *HTTPFetcher) FetchContent(ctx context.Context, contentPath string) ([]b
 	// Otherwise, resolve against HTTP base URL
 	contentURL, err := f.resolveContentURL(contentPath)
 	if err != nil {
+		return nil, err
+	}
+	contentU, err := url.Parse(contentURL)
+	if err != nil {
+		return nil, fmt.Errorf("parsing resolved content URL: %w", err)
+	}
+	if err := f.validateHTTPScheme(contentU); err != nil {
 		return nil, err
 	}
 
