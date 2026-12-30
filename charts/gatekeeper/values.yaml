@@ -103,6 +103,7 @@ preInstall:
       repository: null
       tag: v3.25.0-beta.0
 postUpgrade:
+  podSecurityContext: {}
   labelNamespace:
     serviceAccount:
       name: gatekeeper-update-namespace-label-post-upgrade
@@ -139,6 +140,7 @@ postUpgrade:
     runAsNonRoot: true
     runAsUser: 1000
 postInstall:
+  podSecurityContext: {}
   labelNamespace:
     serviceAccount:
       name: gatekeeper-update-namespace-label
@@ -186,6 +188,7 @@ postInstall:
     runAsNonRoot: true
     runAsUser: 1000
 preUninstall:
+  podSecurityContext: {}
   deleteWebhookConfigurations:
     serviceAccount:
       name: gatekeeper-delete-webhook-configs
@@ -373,6 +376,7 @@ audit:
   disableAuditSidecar: false
   disableStatusOperation: false
 crds:
+  podSecurityContext: {}
   affinity: {}
   tolerations: []
   nodeSelector: { kubernetes.io/os: linux }

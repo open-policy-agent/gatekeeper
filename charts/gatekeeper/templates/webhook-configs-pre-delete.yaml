@@ -22,6 +22,10 @@ spec:
         {{- include "gatekeeper.commonLabels" . | nindent 8 }}
     spec:
       restartPolicy: OnFailure
+      {{- if .Values.preUninstall.podSecurityContext }}
+      securityContext:
+        {{- toYaml .Values.preUninstall.podSecurityContext | nindent 8 }}
+      {{- end }}
       {{- if .Values.preUninstall.deleteWebhookConfigurations.image.pullSecrets }}
       imagePullSecrets:
       {{- .Values.preUninstall.deleteWebhookConfigurations.image.pullSecrets | toYaml | nindent 12 }}
