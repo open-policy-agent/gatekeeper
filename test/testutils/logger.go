@@ -43,22 +43,17 @@ func NewTestWriter(t *testing.T) *Writer {
 }
 
 func (w *Writer) Write(p []byte) (n int, err error) {
-	w.t.Helper()
-
+	// Cleanup must wait for in-flight calls to the test runner, including Helper.
 	w.stoppedMtx.RLock()
-	stopped := w.stopped
-	w.stoppedMtx.RUnlock()
+	defer w.stoppedMtx.RUnlock()
 
-	if stopped {
+	if w.stopped {
 		// The test has completed and we shouldn't log anything else to the test runner.
 		return 0, os.ErrClosed
 	}
 
-	pstr := string(p)
-	pstr = strings.TrimSpace(pstr)
-
-	// t.Log is threadsafe.
-	w.t.Log(pstr)
+	w.t.Helper()
+	w.t.Log(strings.TrimSpace(string(p)))
 
 	return len(p), nil
 }

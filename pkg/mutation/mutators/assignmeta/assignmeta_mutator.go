@@ -208,3 +208,8 @@ func IsValidAssignMetadata(assignMeta *mutationsunversioned.AssignMetadata) erro
 	}
 	return nil
 }
+
+// KindNames returns the explicit match kinds, or nil for a wildcard.
+func (m *Mutator) KindNames() []string {
+	return match.KindNames(m.assignMetadata.Spec.Match.Kinds)
+}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/wildcard"
@@ -354,4 +355,17 @@ func contains(set []string, element string) bool {
 		}
 	}
 	return false
+}
+
+// KindNames returns a conservative set of candidate names across all groups.
+// An absent or wildcard selector matches every kind and returns nil.
+func KindNames(selectors []Kinds) []string {
+	var names []string
+	for _, selector := range selectors {
+		if len(selector.Kinds) == 0 || slices.Contains(selector.Kinds, Wildcard) {
+			return nil
+		}
+		names = append(names, selector.Kinds...)
+	}
+	return names
 }

@@ -2,7 +2,6 @@ package target
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 
 	"github.com/open-policy-agent/frameworks/constraint/pkg/core/constraints"
@@ -160,14 +159,7 @@ func (*K8sValidationTarget) MatcherKeys(matcher constraints.Matcher) []string {
 	if !ok || m.match == nil {
 		return nil
 	}
-	var keys []string
-	for _, selector := range m.match.Kinds {
-		if len(selector.Kinds) == 0 || slices.Contains(selector.Kinds, match.Wildcard) {
-			return nil
-		}
-		keys = append(keys, selector.Kinds...)
-	}
-	return keys
+	return match.KindNames(m.match.Kinds)
 }
 
 // ReviewPartition uses the explicit namespace shared by both objects in

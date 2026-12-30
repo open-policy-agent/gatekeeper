@@ -15,6 +15,7 @@ import (
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/readiness"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/util"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/watch"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook/routing"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,7 +37,10 @@ var log = logf.Log.WithName("controller").WithValues("kind", "ExpansionTemplate"
 // eventQueueSize is how many events to queue before blocking.
 const eventQueueSize = 1024
 
+func (a *Adder) InjectWebhookRouting(w routing.Webhooks) { a.route = w.Validation }
+
 type Adder struct {
+	route           *routing.Registration
 	WatchManager    *watch.Manager
 	ExpansionSystem *expansion.System
 	Tracker         *readiness.Tracker
@@ -56,6 +60,7 @@ func (a *Adder) Add(mgr manager.Manager) error {
 		return nil
 	}
 	r := newReconciler(mgr, a.ExpansionSystem, a.GetPod, a.Tracker)
+	r.route = a.route
 	return add(mgr, r)
 }
 
@@ -72,6 +77,7 @@ func (a *Adder) InjectGetPod(getPod func(ctx context.Context) (*corev1.Pod, erro
 }
 
 type Reconciler struct {
+	route *routing.Registration
 	client.Client
 	system       *expansion.System
 	scheme       *runtime.Scheme
@@ -173,7 +179,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, request reconcile.Request) (
 		return reconcile.Result{}, r.deleteStatus(ctx, request.Name)
 	}
 
+	release, err := r.route.BeforeChange(ctx)
+	if err != nil {
+		return reconcile.Result{}, err
+	}
 	upsertErr := r.system.UpsertTemplate(et)
+	release()
 	if upsertErr == nil {
 		r.getTracker().Observe(versionedET)
 		r.registry.add(request.NamespacedName, metrics.ActiveStatus)

@@ -238,13 +238,8 @@ func (r *ReconcileConstraint) authoritativeVAPMatchingConfig(ctx context.Context
 		for index := range configuration.Webhooks {
 			candidate := &configuration.Webhooks[index]
 			if candidate.Name == webhook.ValidatingWebhookName {
-				matching = &webhookconfigcache.WebhookMatchingConfig{
-					NamespaceSelector: candidate.NamespaceSelector,
-					ObjectSelector:    candidate.ObjectSelector,
-					Rules:             candidate.Rules,
-					MatchPolicy:       candidate.MatchPolicy,
-					MatchConditions:   candidate.MatchConditions,
-				}
+				config := webhookconfigcache.ForPolicy(candidate)
+				matching = &config
 				break
 			}
 		}

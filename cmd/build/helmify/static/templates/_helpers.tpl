@@ -183,8 +183,15 @@ Extra env vars for audit and controller-manager pods
 Extra env vars for controller-manager pods
 */}}
 {{- define "controllerManager.extraEnvs" -}}
-{{- if .Values.controllerManager.extraEnvs }}
-{{- toYaml .Values.controllerManager.extraEnvs }}
+{{- $env := .Values.controllerManager.extraEnvs | default list -}}
+{{- if eq (get (.Values.validatingWebhookAnnotations | default dict) "gatekeeper.sh/webhook-routing") "automatic" -}}
+{{- $env = append $env (dict "name" "GATEKEEPER_VALIDATING_WEBHOOK_ROUTING" "value" "automatic") -}}
+{{- end -}}
+{{- if eq (get (.Values.mutatingWebhookAnnotations | default dict) "gatekeeper.sh/webhook-routing") "automatic" -}}
+{{- $env = append $env (dict "name" "GATEKEEPER_MUTATING_WEBHOOK_ROUTING" "value" "automatic") -}}
+{{- end -}}
+{{- if $env }}
+{{- toYaml $env }}
 {{- end -}}
 {{- end -}}
 

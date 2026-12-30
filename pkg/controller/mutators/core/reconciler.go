@@ -31,6 +31,7 @@ import (
 	mutationschema "github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/schema"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/mutation/types"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/readiness"
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook/routing"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -84,6 +85,7 @@ func newReconciler(
 
 // Reconciler reconciles mutator objects.
 type Reconciler struct {
+	route *routing.Registration
 	client.Client
 	gvk            schema.GroupVersionKind
 	newMutationObj func() client.Object
@@ -177,7 +179,20 @@ func (r *Reconciler) reconcileUpsert(ctx context.Context, id types.ID, obj clien
 		return r.updateStatusWithError(ctx, obj, err)
 	}
 
-	if errToUpsert := r.system.Upsert(mutator); errToUpsert != nil {
+	var release func()
+	if r.route != nil {
+		if current := r.system.Get(id); current == nil || mutator.HasDiff(current) {
+			release, err = r.route.BeforeChange(ctx)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	errToUpsert := r.system.Upsert(mutator)
+	if release != nil {
+		release()
+	}
+	if errToUpsert != nil {
 		r.log.Error(err, "Insert failed", "resource",
 			client.ObjectKeyFromObject(obj))
 		r.getTracker().TryCancelExpect(obj)

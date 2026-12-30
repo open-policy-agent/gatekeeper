@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"sync"
 
+	"github.com/open-policy-agent/gatekeeper/v3/pkg/webhook/routing"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -18,6 +19,18 @@ type WebhookMatchingConfig struct {
 	Rules             []admissionregistrationv1.RuleWithOperations `json:"rules,omitempty"`
 	MatchPolicy       *admissionregistrationv1.MatchPolicyType     `json:"matchPolicy,omitempty"`
 	MatchConditions   []admissionregistrationv1.MatchCondition     `json:"matchConditions,omitempty"`
+}
+
+// ForPolicy returns the operator's webhook scope for both cached and
+// authoritative VAP generation. Routing only controls HTTP dispatch.
+func ForPolicy(h *admissionregistrationv1.ValidatingWebhook) WebhookMatchingConfig {
+	return WebhookMatchingConfig{
+		NamespaceSelector: h.NamespaceSelector,
+		ObjectSelector:    h.ObjectSelector,
+		Rules:             h.Rules,
+		MatchPolicy:       h.MatchPolicy,
+		MatchConditions:   routing.PolicyConditions(h.MatchConditions),
+	}
 }
 
 // WebhookConfigCache maintains the current state of webhook configurations.
