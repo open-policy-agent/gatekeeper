@@ -112,7 +112,7 @@ Gatekeeper is a Kubernetes admission controller that provides policy-based gover
 **Key Integration Points:**
 - **OPA Frameworks:** `pkg/controller/constrainttemplate/` integrates constraint evaluation
 - **cert-controller:** `main.go` sets up automatic TLS certificate rotation
-- **Webhook Logic:** `pkg/webhook/admission/` handles policy evaluation during admission
+- **Webhook Logic:** `pkg/webhook/policy.go` handles policy evaluation during admission
 
 **Testing Infrastructure:**
 - **Unit Tests:** `*_test.go` files use testify/suite with envtest for Kubernetes APIs
@@ -234,7 +234,7 @@ Gatekeeper heavily relies on the **OPA Frameworks/Constraint** library (`github.
 
 **Key Integration Points:**
 - `pkg/controller/constrainttemplate/`: Uses frameworks for template validation and CRD management
-- `pkg/webhook/admission/`: Leverages constraint client for policy evaluation during admission
+- `pkg/webhook/policy.go`: Leverages constraint client for policy evaluation during admission
 - `pkg/audit/`: Uses frameworks for periodic compliance checking of existing resources
 - `pkg/drivers/`: Integrates with frameworks' policy engine drivers (Rego/CEL)
 
