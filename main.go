@@ -155,6 +155,13 @@ func main() {
 
 func innerMain() int {
 	flag.Parse()
+
+	// Suppress benign TLS handshake EOF noise from infrastructure TCP probes
+	// that dial the webhook port without completing TLS (OVN/LB health checks).
+	// controller-runtime does not set http.Server.ErrorLog, so these lines are
+	// emitted via the process-wide stdlib logger (Go #26918 recommended filter).
+	util.FilterBenignTLSHandshakeErrors()
+
 	encoder, ok := logLevelEncoders[*logLevelEncoder]
 	if !ok {
 		setupLog.Error(fmt.Errorf("invalid log level encoder: %v", *logLevelEncoder), "Invalid log level encoder")
