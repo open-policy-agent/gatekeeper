@@ -17,6 +17,12 @@ flag is provided, all functionality will be enabled by default.
 
 Below are the operations Gatekeeper supports
 
+## Replica counts
+
+The validating and mutating webhook operations can be scaled horizontally. One replica is sufficient for small clusters and evaluation, while the Helm chart defaults to `replicas: 3` to leave capacity for transient pod failures and rolling updates. Additional replicas can increase admission capacity and availability, but they also add API server watches, per-pod status objects, and time for the cluster to converge.
+
+Audit and status reporting have different scaling considerations: both should run as singleton operations. If the webhook, audit, and status operations share the same controller-manager pods, do not treat increasing `replicas` as a general scaling recommendation for those operations. Separate the operations as described below when scaling admission capacity independently.
+
 ## Validating Webhook
 
 __--operation key:__ `webhook`
