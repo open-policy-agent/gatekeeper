@@ -100,6 +100,21 @@ func Test_formatOutput(t *testing.T) {
 	}
 }
 
+// Test_formatOutputNoResultsJSON makes sure that `gator test -o json` prints
+// an empty JSON array, not null, when there are no results.
+func Test_formatOutputNoResultsJSON(t *testing.T) {
+	for name, input := range map[string][]*test.GatorResult{
+		"nil results":   nil,
+		"empty results": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := formatOutput("json", input, nil); got != "[]" {
+				t.Fatalf("got %q, want %q", got, "[]")
+			}
+		})
+	}
+}
+
 // Test_enforcableFailures makes sure that the `gator test` is able to detect
 // denied constraints when if found some.
 func Test_enforcableFailures(t *testing.T) {
