@@ -440,7 +440,9 @@ This section covers how to configure different metric backends to export the met
 
 Gatekeeper exposes Prometheus metrics by default on port `8888` at the `/metrics` path. You can configure a Prometheus instance to scrape this endpoint. This is the default exporter.
 
-- set `--prometheus-port`. Prometheus port for metrics backend.
+Use `--prometheus-port` to change the port and `--prometheus-bind-address` to select the local address. By default the exporter listens on all interfaces. To restrict access to the Pod's loopback interface, set `--prometheus-bind-address=127.0.0.1` (IPv4) or `--prometheus-bind-address=::1` (IPv6). A collector in the same Pod can then scrape the endpoint, while a Prometheus server in another Pod cannot scrape it via the Gatekeeper Pod IP or a Service.
+
+With Helm, set `prometheusBindAddress` to apply the address to both the audit and controller-manager Pods. Each keeps its own configured metrics port.
 
 ### OpenTelemetry
 
