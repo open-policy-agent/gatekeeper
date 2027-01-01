@@ -141,9 +141,8 @@ func readFile(filename string) ([]*source, error) {
 		if err != nil {
 			return nil, fmt.Errorf("opening file %q: %w", f, err)
 		}
-		defer file.Close()
-
 		us, err := ReadK8sResources(bufio.NewReader(file))
+		_ = file.Close()
 		if err != nil {
 			return nil, fmt.Errorf("reading file %q: %w", f, err)
 		}
