@@ -137,15 +137,9 @@ func readFile(filename string) ([]*source, error) {
 	}
 
 	for _, f := range expanded {
-		file, err := os.Open(f)
+		us, err := readResourcesFromFile(f)
 		if err != nil {
-			return nil, fmt.Errorf("opening file %q: %w", f, err)
-		}
-		defer file.Close()
-
-		us, err := ReadK8sResources(bufio.NewReader(file))
-		if err != nil {
-			return nil, fmt.Errorf("reading file %q: %w", f, err)
+			return nil, err
 		}
 
 		sources = append(sources, &source{
@@ -155,6 +149,24 @@ func readFile(filename string) ([]*source, error) {
 	}
 
 	return sources, nil
+}
+
+// readResourcesFromFile reads the Kubernetes resources of a single file and
+// closes it before returning, so that reading a directory does not keep every
+// file in it open until the whole directory has been read.
+func readResourcesFromFile(filename string) ([]*unstructured.Unstructured, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, fmt.Errorf("opening file %q: %w", filename, err)
+	}
+	defer file.Close()
+
+	us, err := ReadK8sResources(bufio.NewReader(file))
+	if err != nil {
+		return nil, fmt.Errorf("reading file %q: %w", filename, err)
+	}
+
+	return us, nil
 }
 
 func readFiles(filenames []string) ([]*source, error) {
