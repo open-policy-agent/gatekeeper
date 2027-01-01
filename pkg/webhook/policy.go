@@ -918,6 +918,12 @@ func (h *validationHandler) createReviewForRequest(ctx context.Context, req *adm
 }
 
 func createReviewForResultant(obj *unstructured.Unstructured, ns *corev1.Namespace, operation admissionv1.Operation) *target.AugmentedUnstructured {
+	// Resultant resources are objects the controller will create. Review parent
+	// CREATE and UPDATE requests as CREATE so policies that skip UPDATE still
+	// evaluate the expanded resources.
+	if operation == admissionv1.Create || operation == admissionv1.Update {
+		operation = admissionv1.Create
+	}
 	return &target.AugmentedUnstructured{
 		Object:    *obj,
 		Namespace: ns,

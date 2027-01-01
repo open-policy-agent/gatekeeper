@@ -430,22 +430,26 @@ func TestReviewRequest(t *testing.T) {
 	}
 }
 
-func TestReviewRequestExpandedResourcesPreserveOperation(t *testing.T) {
+func TestReviewRequestExpandedResourcesOperation(t *testing.T) {
 	tests := []struct {
-		name      string
-		operation admissionv1.Operation
+		name          string
+		operation     admissionv1.Operation
+		wantOperation admissionv1.Operation
 	}{
 		{
-			name:      "create",
-			operation: admissionv1.Create,
+			name:          "create",
+			operation:     admissionv1.Create,
+			wantOperation: admissionv1.Create,
 		},
 		{
-			name:      "update",
-			operation: admissionv1.Update,
+			name:          "update",
+			operation:     admissionv1.Update,
+			wantOperation: admissionv1.Create,
 		},
 		{
-			name:      "delete",
-			operation: admissionv1.Delete,
+			name:          "delete",
+			operation:     admissionv1.Delete,
+			wantOperation: admissionv1.Delete,
 		},
 	}
 
@@ -457,7 +461,7 @@ func TestReviewRequestExpandedResourcesPreserveOperation(t *testing.T) {
 
 			_, err = opa.AddTemplate(ctx, expectedOperationTemplate())
 			require.NoError(t, err)
-			_, err = opa.AddConstraint(ctx, expectedOperationConstraint(tt.operation))
+			_, err = opa.AddConstraint(ctx, expectedOperationConstraint(tt.wantOperation))
 			require.NoError(t, err)
 
 			template := &expansionunversioned.ExpansionTemplate{}
@@ -503,7 +507,7 @@ func TestReviewRequestExpandedResourcesPreserveOperation(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, resp.Results())
 			for _, result := range resp.Results() {
-				require.Contains(t, result.Msg, string(tt.operation))
+				require.Contains(t, result.Msg, string(tt.wantOperation))
 			}
 		})
 	}
