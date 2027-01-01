@@ -9,7 +9,7 @@ import (
 	traceapi "cloud.google.com/go/trace/apiv2"
 	stackdriver "github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric"
 	"github.com/open-policy-agent/gatekeeper/v3/pkg/metrics/exporters/common"
-	"go.opentelemetry.io/contrib/detectors/aws/ec2"
+	"go.opentelemetry.io/contrib/detectors/aws/ec2/v2"
 	"go.opentelemetry.io/contrib/detectors/gcp"
 	"go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
